@@ -38,20 +38,30 @@ func (a *App) reconcileOnce() {
 	if a.nfHelper == nil {
 		return
 	}
+	// весь тик под nfMu: верификация/ре-инаблы/порядок джампов не должны
+	// интерливиться с bulk-PUT групп и одиночными правками (шторм 09.12:
+	//Enable групп падал на чужих desire-операциях -> 500 и усечения)
+	a.nfMu.Lock()
+	defer a.nfMu.Unlock()
 
 	// (1) дифф-коммит модели в live: стёртые ndm прыжки/цепочки
 	// возвращаются из модели желаний
-	if err := a.ForceCommitIPTables(); err != nil {
+	if err := a.forceCommitIPTablesNF(); err != nil {
 		log.Warn().Err(err).Msg("reconcile: iptables commit failed, will retry next tick")
 		return
 	}
+
+	// один live-снапшот на тик: прежде groupHooksPresent гонял
+	// iptables-save НА КАЖДУЮ группу - 26 групп x каждые 30с держали
+	// CPU softfloat-MIPS в потолке (усилитель шторма 09.12)
+	live4, live4ok := a.liveRulesSnapshot(a.nfHelper.IPTables4)
 
 	// (2) живая верификация точек подключения по каждой включённой группе
 	for _, g := range a.ruleSetSnapshot() {
 		if !g.Enabled() || !g.ConfiguredEnabled() {
 			continue
 		}
-		if a.groupHooksPresent(g) {
+		if a.groupHooksPresentLive(g, live4, live4ok) {
 			continue
 		}
 		log.Warn().
@@ -73,26 +83,38 @@ func (a *App) reconcileOnce() {
 
 	// (3) порядок джампов = приоритет групп (rev25): ре-инабл выше мог
 	// увести джамп в конец; чиним и прочий дрейф (no-op без расхождения)
-	a.EnforceGroupJumpOrder()
+	a.enforceGroupJumpOrderNF(live4, live4ok)
 }
 
-// groupHooksPresent проверяет ЖИВОЕ (не модельное) состояние: 4 прыжка
-// -j/-g MT_<id> в builtin-цепочках + существование самой цепочки (тела) в
-// filter/mangle/nat. У localOnly-группы OUTPUT-прыжка нет по дизайну -
-// без пропуска точка считалась бы пропажей каждые 30с (вечный
-// disable/enable). Ошибка чтения live-правил не наказывает группу
-// (true), чтобы не пересобирать всё при разовом сбое iptables-save.
-func (a *App) groupHooksPresent(g *RuleSet) bool {
+// liveRulesSnapshot читает live-iptables один раз (nil IPT - nil, false).
+func (a *App) liveRulesSnapshot(ipt *iptables.IPTables) (map[string]map[string][]iptables.Rule, bool) {
+	if ipt == nil {
+		return nil, false
+	}
+	live, err := ipt.GetCurrentRules()
+	if err != nil {
+		log.Warn().Err(err).Msg("reconcile: failed to read live iptables, skipping verification")
+		return nil, false
+	}
+	return live, true
+}
+
+// groupHooksPresentLive проверяет ЖИВОЕ (не модельное) состояние по
+// общему снапшоту тика: 4 прыжка -j/-g MT_<id> в builtin-цепочках +
+// существование самой цепочки (тела) в filter/mangle/nat. У localOnly-
+// группы OUTPUT-прыжка нет по дизайну - без пропуска точка считалась бы
+// пропажей каждые 30с (вечный disable/enable). Отсутствие снапшота
+// (нет IPT / сбой чтения) не наказывает группу (true), чтобы не
+// пересобирать всё при разовом сбое iptables-save.
+func (a *App) groupHooksPresentLive(g *RuleSet, live map[string]map[string][]iptables.Rule, ok bool) bool {
 	if a.nfHelper == nil || a.nfHelper.IPTables4 == nil {
+		return true
+	}
+	if !ok {
 		return true
 	}
 	runtimeKey := g.RuntimeKey()
 	chainName := a.nfHelper.ChainPrefix + runtimeKey
-	live, err := a.nfHelper.IPTables4.GetCurrentRules()
-	if err != nil {
-		log.Warn().Err(err).Msg("reconcile: failed to read live iptables, skipping verification")
-		return true
-	}
 	for _, hp := range groupHookPoints {
 		if g.localOnly() && hp.table == "mangle" && hp.chain == "OUTPUT" {
 			continue

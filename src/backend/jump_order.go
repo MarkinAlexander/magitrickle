@@ -20,10 +20,38 @@ var jumpOrderParents = []string{"PREROUTING", "OUTPUT"}
 // EnforceGroupJumpOrder: при расхождении live-порядка джампов с конфигом
 // переупорядочивает. Читает live один раз; без дрейфа - ничего не делает.
 func (a *App) EnforceGroupJumpOrder() {
-	if a.nfHelper == nil || !a.groupJumpOrderDrifted() {
+	a.nfMu.Lock()
+	defer a.nfMu.Unlock()
+	a.enforceGroupJumpOrderNF(nil, false)
+}
+
+// enforceGroupJumpOrderNF - вариант под уже взятым nfMu; live-снапшот
+// можно передать снаружи (общий на тик reconcile), nil = читаем сами.
+func (a *App) enforceGroupJumpOrderNF(live4 map[string]map[string][]iptables.Rule, live4ok bool) {
+	if a.nfHelper == nil {
+		return
+	}
+	if !live4ok {
+		snap, ok := a.liveRulesSnapshot(a.nfHelper.IPTables4)
+		live4, live4ok = snap, ok
+	}
+	if !live4ok || !a.groupJumpOrderDriftedLive(live4) {
 		return
 	}
 	a.reorderGroupJumps()
+}
+
+// groupJumpOrderDrifted - самостоятельная проверка (читает live); тесты и
+// разовые вызовы. Тик reconcile пользуется общим снапшотом тика.
+func (a *App) groupJumpOrderDrifted() bool {
+	if a.nfHelper == nil || a.nfHelper.IPTables4 == nil {
+		return false
+	}
+	live, ok := a.liveRulesSnapshot(a.nfHelper.IPTables4)
+	if !ok {
+		return false
+	}
+	return a.groupJumpOrderDriftedLive(live)
 }
 
 // expectedJumpChains - цепочки включённых групп в порядке конфига;
@@ -52,36 +80,43 @@ func (a *App) snapshotJumpChains() []string {
 	return chains
 }
 
-// groupJumpOrderDrifted: live-последовательность наших джампов (чужие
+// groupJumpOrderDriftedLive: live-последовательность наших джампов (чужие
 // правила и цепочки несуществующих групп отброшены) отличается от порядка
 // конфига хотя бы в одной родительской цепочке одного из семейств.
-func (a *App) groupJumpOrderDrifted() bool {
+// v4 приходит общим снапшотом тика, v6 читается здесь (правил мало);
+// разовый сбой чтения - не повод пересобирать (как в groupHooksPresent).
+func (a *App) groupJumpOrderDriftedLive(live4 map[string]map[string][]iptables.Rule) bool {
 	if a.nfHelper == nil || a.nfHelper.IPTables4 == nil {
 		return false
 	}
-	for _, ipt := range []*iptables.IPTables{a.nfHelper.IPTables4, a.nfHelper.IPTables6} {
-		if ipt == nil {
-			continue
+	ours := a.snapshotJumpChains()
+	for _, parent := range jumpOrderParents {
+		expected := a.expectedJumpChains(parent)
+		if !jumpOrderMatches(live4["mangle"][parent], expected, ours) {
+			return true
 		}
-		live, err := ipt.GetCurrentRules()
-		if err != nil {
-			// разовый сбой чтения - не повод пересобирать (как в
-			// groupHooksPresent)
-			return false
-		}
-		for _, parent := range jumpOrderParents {
-			expected := a.expectedJumpChains(parent)
-			if !jumpOrderMatches(live["mangle"][parent], expected) {
-				return true
-			}
+	}
+	if a.nfHelper.IPTables6 == nil {
+		return false
+	}
+	live6, err := a.nfHelper.IPTables6.GetCurrentRules()
+	if err != nil {
+		return false
+	}
+	for _, parent := range jumpOrderParents {
+		expected := a.expectedJumpChains(parent)
+		if !jumpOrderMatches(live6["mangle"][parent], expected, ours) {
+			return true
 		}
 	}
 	return false
 }
 
 // jumpOrderMatches: наши джампы идут по live в порядке expected (чужие
-// правила между ними не считаются дрейфом).
-func jumpOrderMatches(live []iptables.Rule, expected []string) bool {
+// правила между ними не считаются дрейфом). Наш прыжок ВНЕ ожидания -
+// тоже дрейф: хвост выключенной группы не должен жить в builtin-цепочке
+// до случайного повода (тест «missing jump must be drift», rev26).
+func jumpOrderMatches(live []iptables.Rule, expected, ours []string) bool {
 	if len(expected) == 0 {
 		return true
 	}
@@ -89,11 +124,18 @@ func jumpOrderMatches(live []iptables.Rule, expected []string) bool {
 	for _, ch := range expected {
 		want[ch] = true
 	}
+	known := make(map[string]bool, len(ours))
+	for _, ch := range ours {
+		known[ch] = true
+	}
 	idx := 0
 	for _, rule := range live {
 		target, ok := jumpTarget(rule)
-		if !ok || !want[target] {
+		if !ok || !known[target] {
 			continue
+		}
+		if !want[target] {
+			return false
 		}
 		if idx >= len(expected) || expected[idx] != target {
 			return false

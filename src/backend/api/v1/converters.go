@@ -14,6 +14,37 @@ import (
 
 var colorRegExp = regexp2.MustCompile(`^#[0-9a-f]{6}$`, regexp2.IgnoreCase)
 
+// cloneGroup - глубокая копия модели группы: GroupFromReq мутирует
+// существующую модель на месте, а инкрементальный PutGroups (rev26)
+// сравнивает живую модель с присланной - мерджить надо в клон, иначе
+// дифф сравнит указатель сам с собой и изменение не пересоберёт группу
+func cloneGroup(src *models.Group) *models.Group {
+	if src == nil {
+		return nil
+	}
+	out := &models.Group{
+		ID:        src.ID,
+		Name:      src.Name,
+		Color:     src.Color,
+		Interface: src.Interface,
+		Enable:    src.Enable,
+		LocalOnly: src.LocalOnly,
+	}
+	if src.Sources != nil {
+		out.Sources = append([]string(nil), src.Sources...)
+	}
+	if src.Rules != nil {
+		// по полям, не копией структуры: Rule несёт sync.Once компиляции
+		out.Rules = make([]*models.Rule, 0, len(src.Rules))
+		for _, r := range src.Rules {
+			out.Rules = append(out.Rules, &models.Rule{
+				ID: r.ID, Name: r.Name, Type: r.Type, Rule: r.Rule, Enable: r.Enable,
+			})
+		}
+	}
+	return out
+}
+
 // isValidSource - элемент списка источников группы: одиночный IP или CIDR
 func isValidSource(src string) bool {
 	if _, _, err := net.ParseCIDR(src); err == nil {

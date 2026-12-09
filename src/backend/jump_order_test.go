@@ -147,16 +147,17 @@ func TestJumpOrderMatches(t *testing.T) {
 		mk("-j", "MT_a"),
 		mk("-j", "MT_b"),
 	}
-	if !jumpOrderMatches(live, []string{"MT_a", "MT_b"}) {
+	ours := []string{"MT_a", "MT_b"}
+	if !jumpOrderMatches(live, []string{"MT_a", "MT_b"}, ours) {
 		t.Fatalf("foreign rules must not count as drift")
 	}
-	if jumpOrderMatches(live, []string{"MT_b", "MT_a"}) {
+	if jumpOrderMatches(live, []string{"MT_b", "MT_a"}, ours) {
 		t.Fatalf("wrong order must be drift")
 	}
-	if jumpOrderMatches(live, []string{"MT_a"}) {
+	if jumpOrderMatches(live, []string{"MT_a"}, ours) {
 		t.Fatalf("missing jump must be drift")
 	}
-	if !jumpOrderMatches(live, nil) {
+	if !jumpOrderMatches(live, nil, ours) {
 		t.Fatalf("empty expectation never drifts")
 	}
 }

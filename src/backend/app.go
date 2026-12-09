@@ -3,6 +3,7 @@ package magitrickle
 import (
 	"errors"
 	"fmt"
+	"reflect"
 	"sync"
 	"sync/atomic"
 
@@ -34,6 +35,15 @@ type App struct {
 	stateMu sync.RWMutex
 
 	subscriptionSyncMu sync.Mutex
+
+	// nfMu сериализует ВСЕ потоки, мутирующие netfilter (bulk-PUT групп,
+	// reconcile-тик, порядок джампов, netfilter.d-хук). Внутренний лок
+	// IPTables-хелпера пер-операционный: последовательности из разных
+	// горутин интерливились, Enable группы падал на чужих desire-операциях
+	// -> 500 и откат, а рантайм оставался полусобранным (шторм 09.12:
+	// mawg-PUT против reconcile-тика, усечения списка в GET).
+	// Порядок локов: nfMu снаружи, stateMu внутри; обратной вложенности нет.
+	nfMu sync.Mutex
 
 	dnsMITM              *dnsMITMProxy.DNSMITMProxy
 	nfHelper             *netfilterTools.Helper
@@ -86,6 +96,145 @@ func (a *App) AddGroup(groupModel *models.Group) error {
 	a.stateMu.Lock()
 	defer a.stateMu.Unlock()
 	return a.addGroupLocked(groupModel)
+}
+
+// NFApply выполняет fn под сериализатором netfilter-операций: обработчики
+// API оборачивают им свои последовательности Enable/Disable/Commit, чтобы
+// не интерливиться с reconcile-тиком и чужими PUT (см. nfMu).
+func (a *App) NFApply(fn func() error) error {
+	a.nfMu.Lock()
+	defer a.nfMu.Unlock()
+	return fn()
+}
+
+// ReplaceUserGroups заменяет список пользовательских групп одним батчем.
+// Инкрементально, как у подписок: группы с неизменившейся моделью не
+// трогаются вовсе (текущий bulk-PUT рвал цепочки ВСЕХ групп на каждую
+// запись - на softfloat-MIPS это десятки секунд iptables-работы, mawg
+// пишет список сплошь и рядом: sniq-дрейф, ротации, лестница порядка).
+// Список моделей меняется одним присваиванием под stateMu - GET групп
+// никогда не видит полусобранный список (это и выглядело как «усечение
+// рантайма» в шторме 09.12). Возвращает список неудач: пустой = батч
+// встал целиком, иначе конфиг откачен к прежнему списку.
+func (a *App) ReplaceUserGroups(newModels []*models.Group) (failures []string) {
+	a.nfMu.Lock()
+	defer a.nfMu.Unlock()
+	return a.replaceUserGroupsNF(newModels)
+}
+
+func (a *App) replaceUserGroupsNF(newModels []*models.Group) (failures []string) {
+	validate := func(models []*models.Group) []string {
+		var bad []string
+		seen := make(map[intID.ID]bool, len(models))
+		for _, m := range models {
+			if seen[m.ID] {
+				bad = append(bad, fmt.Sprintf("%q: duplicate id", m.Name))
+				continue
+			}
+			seen[m.ID] = true
+			dup := make(map[[4]byte]struct{}, len(m.Rules))
+			for _, r := range m.Rules {
+				if _, ok := dup[r.ID]; ok {
+					bad = append(bad, fmt.Sprintf("%q: duplicate rule id", m.Name))
+					break
+				}
+				dup[r.ID] = struct{}{}
+			}
+		}
+		return bad
+	}
+	if bad := validate(newModels); len(bad) > 0 {
+		return bad
+	}
+
+	a.stateMu.Lock()
+	oldSets := append([]*RuleSet(nil), a.userRuleSets...)
+	oldModels := make([]*models.Group, 0, len(oldSets))
+	for _, g := range oldSets {
+		oldModels = append(oldModels, g.Model())
+	}
+
+	desired := make(map[intID.ID]*models.Group, len(newModels))
+	for _, m := range newModels {
+		desired[m.ID] = m
+	}
+	next := make([]*RuleSet, 0, len(newModels))
+	reuse := make(map[intID.ID]*RuleSet, len(oldSets))
+	// неизменившиеся: модель глубоко равна и группа жива в рантайме -
+	// переезжает как есть, iptables не трогаем
+	for _, g := range oldSets {
+		m, ok := desired[g.IDValue()]
+		if ok && reflect.DeepEqual(g.Model(), m) && g.Enabled() {
+			reuse[g.IDValue()] = g
+		}
+	}
+	// порядок списка = порядок нового конфига (приоритет групп, rev25)
+	created := make([]*RuleSet, 0, len(newModels))
+	for _, m := range newModels {
+		if g, ok := reuse[m.ID]; ok {
+			next = append(next, g)
+			continue
+		}
+		grp, err := newRuleSet(groupruntime.BuildRuntimeRuleSet(m), a)
+		if err != nil {
+			failures = append(failures, fmt.Sprintf("%q: %v", m.Name, err))
+			continue
+		}
+		next = append(next, grp)
+		created = append(created, grp)
+	}
+	// снятие ушедших/изменившихся: строго ДО присваивания, чтобы список
+	// и рантайм не разъезжались
+	for _, g := range oldSets {
+		if _, kept := reuse[g.IDValue()]; kept {
+			continue
+		}
+		if err := g.Disable(); err != nil {
+			failures = append(failures, fmt.Sprintf("%q: %v", g.DisplayName(), err))
+		}
+	}
+	a.userRuleSets = next
+	a.stateMu.Unlock()
+
+	if a.enabled.Load() {
+		for _, grp := range created {
+			if err := grp.Enable(); err != nil {
+				failures = append(failures, fmt.Sprintf("%q: %v", grp.DisplayName(), err))
+				continue
+			}
+			if err := grp.Sync(); err != nil {
+				failures = append(failures, fmt.Sprintf("%q: %v", grp.DisplayName(), err))
+			}
+		}
+	}
+	if len(failures) > 0 {
+		// откат к прежнему списку: как в прежнем PutGroups, батч атомарен
+		log.Error().Msg("replace groups: batch failed, rolling back")
+		a.stateMu.Lock()
+		for _, g := range a.userRuleSets {
+			if _, kept := reuse[g.IDValue()]; kept {
+				continue
+			}
+			_ = g.Disable()
+		}
+		a.userRuleSets = oldSets
+		a.stateMu.Unlock()
+		if a.enabled.Load() {
+			for _, g := range oldSets {
+				if _, kept := reuse[g.IDValue()]; kept {
+					continue
+				}
+				if err := g.Enable(); err != nil {
+					log.Error().Err(err).Str("group", g.DisplayName()).Msg("rollback: failed to restore group")
+					continue
+				}
+				if err := g.Sync(); err != nil {
+					log.Error().Err(err).Str("group", g.DisplayName()).Msg("rollback: failed to sync group")
+				}
+			}
+		}
+	}
+	return failures
 }
 
 func (a *App) addGroupLocked(groupModel *models.Group) error {

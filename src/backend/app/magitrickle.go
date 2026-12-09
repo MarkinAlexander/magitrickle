@@ -35,6 +35,13 @@ type Main interface {
 	UserGroups() []RuleSet
 	ClearGroups()
 	AddGroup(groupModel *models.Group) error
+	// ReplaceUserGroups - инкрементальная замена списка групп одним
+	// батчем (rev26): неизменившиеся не трогаются, список моделей
+	// публикуется атомарно. Пустой возврат = батч встал целиком.
+	ReplaceUserGroups(groupModels []*models.Group) (failures []string)
+	// NFApply - выполнить fn под сериализатором netfilter-операций:
+	// обработчики API не интерливятся с reconcile-тиком (шторм 09.12).
+	NFApply(fn func() error) error
 	RemoveGroupByIndex(idx int)
 	RemoveGroupByID(id intID.ID) bool
 	SyncSubscriptionRuleSets() error

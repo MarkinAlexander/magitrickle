@@ -266,6 +266,14 @@ func (a *App) Start(ctx context.Context) (err error) {
 }
 
 func (a *App) ForceCommitIPTables() error {
+	a.nfMu.Lock()
+	defer a.nfMu.Unlock()
+	return a.forceCommitIPTablesNF()
+}
+
+// forceCommitIPTablesNF - вариант для вызовов, уже держащих nfMu
+// (reconcile-тик; иначе взаимоблокировка с не-реентерабельным мьютексом).
+func (a *App) forceCommitIPTablesNF() error {
 	if a.nfHelper == nil {
 		return nil
 	}

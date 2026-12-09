@@ -157,15 +157,12 @@ func (h *Handler) PutGroups(w http.ResponseWriter, r *http.Request) {
 		utils.WriteError(w, http.StatusBadRequest, "no groups in request")
 		return
 	}
-	for _, g := range h.userGroups() {
-		_ = g.Disable()
-	}
 	newGroups := make([]*models.Group, len(*req.Groups))
 	for i, gReq := range *req.Groups {
 		var existing *models.Group
 		for _, g := range h.userGroups() {
 			if gReq.ID != nil && g.Model().ID == *gReq.ID {
-				existing = g.Model()
+				existing = cloneGroup(g.Model())
 				break
 			}
 		}
@@ -175,43 +172,21 @@ func (h *Handler) PutGroups(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	// Snapshot the old group models BEFORE ClearGroups: they are needed
-	// to roll the runtime back if the new batch fails to come up,
-	// otherwise a mid-batch failure leaves the runtime truncated.
-	oldGroups := make([]*models.Group, 0, len(h.userGroups()))
-	for _, g := range h.userGroups() {
-		oldGroups = append(oldGroups, g.Model())
-	}
-	rollback := func() {
-		h.app.ClearGroups()
-		for _, g := range oldGroups {
-			if err := h.app.AddGroup(g); err != nil {
-				log.Error().Err(err).Msg("rollback: failed to restore group")
-			}
-		}
-	}
-	h.app.ClearGroups()
-	// Continue past a failing group so the response names EVERY group that
-	// could not come up (with its reason) instead of only the first one.
-	// The rollback below still keeps the batch atomic.
-	var failures []string
-	for _, grp := range newGroups {
-		if err := h.app.AddGroup(grp); err != nil {
-			log.Error().Err(err).Str("group", grp.Name).Msg("bulk put: group failed")
-			failures = append(failures, fmt.Sprintf("%q: %v", grp.Name, err))
-			continue
-		}
-	}
+	// инкрементальный батч под сериализатором nfMu (rev26): неизменившиеся
+	// группы не трогаются, список публикуется атомарно, reconcile не
+	// интерливится с применением. Прежний disable-всех/пересборка рвала
+	// цепочки всех групп на каждую запись, а сбой оставлял рантайм
+	// полусобранным (500-е и «усечения» шторма 09.12)
+	failures := h.app.ReplaceUserGroups(newGroups)
 	if len(failures) > 0 {
-		log.Error().Msg("bulk put failed, rolling back")
-		rollback()
 		utils.WriteError(w, http.StatusInternalServerError,
 			fmt.Sprintf("failed to enable %d group(s): %s", len(failures), strings.Join(failures, "; ")))
 		return
 	}
-	if err := h.app.SyncSubscriptionRuleSets(); err != nil {
-		log.Error().Err(err).Msg("subscription sync failed, rolling back")
-		rollback()
+	if err := h.app.NFApply(func() error {
+		return h.app.SyncSubscriptionRuleSets()
+	}); err != nil {
+		log.Error().Err(err).Msg("subscription sync failed after group replace")
 		utils.WriteError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -247,7 +222,9 @@ func (h *Handler) CreateGroup(w http.ResponseWriter, r *http.Request) {
 		utils.WriteError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if err := h.app.AddGroup(group); err != nil {
+	if err := h.app.NFApply(func() error {
+		return h.app.AddGroup(group)
+	}); err != nil {
 		utils.WriteError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -323,12 +300,19 @@ func (h *Handler) PutGroup(w http.ResponseWriter, r *http.Request) {
 	// "enabled" with no iptables chain in the runtime until the next bulk
 	// PUT or daemon restart.
 	if updatedGroup.Enable {
-		if err := groupWrapper.Enable(); err != nil {
-			utils.WriteError(w, http.StatusInternalServerError, fmt.Sprintf("failed to enable group: %v", err))
-			return
-		}
-		if err := groupWrapper.Sync(); err != nil {
-			utils.WriteError(w, http.StatusInternalServerError, fmt.Sprintf("failed to sync group: %v", err))
+		// Disable/Enable/Sync под сериализатором: не интерливимся с
+		// reconcile-тиком и bulk-PUT (шторм 09.12). Порядок джампов
+		// чинится после критической секции - окно закроет reconcile
+		if err := h.app.NFApply(func() error {
+			if err := groupWrapper.Enable(); err != nil {
+				return fmt.Errorf("failed to enable group: %w", err)
+			}
+			if err := groupWrapper.Sync(); err != nil {
+				return fmt.Errorf("failed to sync group: %w", err)
+			}
+			return nil
+		}); err != nil {
+			utils.WriteError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
 		// ре-Enable аппендит джамп в конец live-цепочки - возвращаем
@@ -358,11 +342,16 @@ func (h *Handler) PutGroup(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) DeleteGroup(w http.ResponseWriter, r *http.Request) {
 	groupIdx, _ := strconv.Atoi(r.Header.Get("groupIdx"))
 	groupWrapper := h.userGroups()[groupIdx]
-	if groupWrapper.Enabled() {
-		if err := groupWrapper.Disable(); err != nil {
-			utils.WriteError(w, http.StatusInternalServerError, fmt.Sprintf("failed to disable group: %v", err))
-			return
+	if err := h.app.NFApply(func() error {
+		if groupWrapper.Enabled() {
+			if err := groupWrapper.Disable(); err != nil {
+				return fmt.Errorf("failed to disable group: %w", err)
+			}
 		}
+		return nil
+	}); err != nil {
+		utils.WriteError(w, http.StatusInternalServerError, err.Error())
+		return
 	}
 	h.app.RemoveGroupByID(groupWrapper.Model().ID)
 	if r.URL.Query().Get("save") == "true" {
