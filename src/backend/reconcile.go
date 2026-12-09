@@ -70,6 +70,10 @@ func (a *App) reconcileOnce() {
 			log.Error().Err(err).Str("group", g.DisplayName()).Msg("reconcile: sync failed")
 		}
 	}
+
+	// (3) порядок джампов = приоритет групп (rev25): ре-инабл выше мог
+	// увести джамп в конец; чиним и прочий дрейф (no-op без расхождения)
+	a.EnforceGroupJumpOrder()
 }
 
 // groupHooksPresent проверяет ЖИВОЕ (не модельное) состояние: 4 прыжка

@@ -97,10 +97,23 @@ func (r *IPSetToLink) insertIPTablesRules(ipt *iptables.IPTables) error {
 	}
 
 	markStr := strconv.Itoa(int(r.mark))
+	// Терминальный ACCEPT после save-mark (кейс 08.12): MARK нетерминален, и
+	// при пересечении адресов групп (Cloudflare и др.) марку перезаписывала
+	// ПОСЛЕДНЯЯ совпавшая цепочка - порядок списка работал наоборот, а после
+	// одиночного ре-Enable группы её джамп уезжал в конец PREROUTING и молча
+	// делал группу самой приоритетной. Первый совпавший джамп теперь ставит
+	// марку и завершает обход mangle: приоритет = позиция группы в конфиге,
+	// верхняя выигрывает. Цель именно ACCEPT, не RETURN: RETURN лишь выходит
+	// из цепочки группы назад в PREROUTING, и пакет доходит до следующих
+	// джампов (живая проверка 08.12: обе цепочки промаркировали одни и те же
+	// пакеты). ACCEPT в mangle останавливает обход таблицы целиком; src-гвард
+	// и REPLY-RETURN выше остаются RETURN - они должны ПРОПУСТИТЬ группу и
+	// отдать пакет следующим.
 	for _, iptablesArgs := range [][]string{
 		{"-m", "conntrack", "--ctdir", "REPLY", "-j", "RETURN"},
 		{"-m", "set", "--match-set", ipsetName, "dst", "-j", "MARK", "--set-mark", markStr},
 		{"-m", "set", "--match-set", ipsetName, "dst", "-j", "CONNMARK", "--save-mark"}, // Without this rule, routing on Keenetic routers did not work; DO NOT REMOVE!
+		{"-m", "set", "--match-set", ipsetName, "dst", "-j", "ACCEPT"},
 	} {
 		err = ipt.Append("mangle", r.chainName, iptablesArgs...)
 		if err != nil {

@@ -331,6 +331,9 @@ func (h *Handler) PutGroup(w http.ResponseWriter, r *http.Request) {
 			utils.WriteError(w, http.StatusInternalServerError, fmt.Sprintf("failed to sync group: %v", err))
 			return
 		}
+		// ре-Enable аппендит джамп в конец live-цепочки - возвращаем
+		// группе её место в порядке конфига (приоритет, rev25)
+		h.app.EnforceGroupJumpOrder()
 	}
 	utils.WriteJson(w, http.StatusOK, RespFromGroup(updatedGroup, true))
 	if r.URL.Query().Get("save") == "true" {

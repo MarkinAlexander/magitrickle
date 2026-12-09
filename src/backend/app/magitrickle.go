@@ -77,6 +77,10 @@ type Main interface {
 	LoadConfig() error
 	SaveConfig() error
 	ForceCommitIPTables() error
+	// EnforceGroupJumpOrder чинит live-порядок джампов групп в mangle до
+	// порядка конфига (приоритет групп: первый совпавший выигрывает, rev25);
+	// без дрейфа - no-op.
+	EnforceGroupJumpOrder()
 	Start(ctx context.Context) (err error)
 }
 
