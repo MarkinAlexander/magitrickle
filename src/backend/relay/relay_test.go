@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/netip"
 	"strconv"
+	"sync"
 	"testing"
 	"time"
 
@@ -30,6 +31,9 @@ func TestParseSourceTarget(t *testing.T) {
 	}
 	if _, err := ParseSource("149.154.160.0/20"); err != nil {
 		t.Fatalf("cidr source: %v", err)
+	}
+	if p, err := ParseSource(" 149.154.175.100 "); err != nil || p.String() != "149.154.175.100/32" {
+		t.Fatalf("bare IPv4 source: %v %v", p, err)
 	}
 	if _, err := ParseSource("2001:db8::1"); err == nil {
 		t.Fatal("ipv6 source accepted")
@@ -80,6 +84,25 @@ func TestCompileRulesOrderAndOff(t *testing.T) {
 		{Sources: nil, Target: "1.2.3.4"},
 	}); err == nil {
 		t.Fatal("empty sources accepted")
+	}
+}
+
+func TestResolverSetGroupRulesPreservesOtherGroups(t *testing.T) {
+	first, err := CompileRules("first", []models.OverrideRule{{Sources: []string{"149.154.175.100"}, Target: "1.1.1.1"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := CompileRules("second", []models.OverrideRule{{Sources: []string{"149.154.175.101/32"}, Target: "1.1.1.2"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolver := NewResolver(map[string][]CompiledRule{"first": first})
+	resolver.SetGroupRules("second", second)
+	for group, tc := range map[string][2]string{"first": {"149.154.175.100:443", "1.1.1.1:443"}, "second": {"149.154.175.101:443", "1.1.1.2:443"}} {
+		target, err := resolver.Resolve(FlowContext{GroupID: group, Original: netip.MustParseAddrPort(tc[0])})
+		if err != nil || target.Address.String() != tc[1] {
+			t.Fatalf("group %q target = %v, %v; want %s", group, target.Address, err, tc[1])
+		}
 	}
 }
 
@@ -182,6 +205,21 @@ func TestServerProxy(t *testing.T) {
 	if st.OK != 1 || st.Active != 1 {
 		t.Fatalf("stats: %+v", st)
 	}
+	_ = conn.Close()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		srv.mu.Lock()
+		sessions := len(srv.sessions)
+		srv.mu.Unlock()
+		if srv.Snapshot().Active == 0 && sessions == 0 && len(srv.slots) == 0 {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	srv.mu.Lock()
+	sessions := len(srv.sessions)
+	srv.mu.Unlock()
+	t.Fatalf("session resources not released: active=%d sessions=%d slots=%d", srv.Snapshot().Active, sessions, len(srv.slots))
 }
 
 func TestServerRejects(t *testing.T) {
@@ -209,6 +247,58 @@ func TestServerRejects(t *testing.T) {
 	conn.SetReadDeadline(time.Now().Add(5 * time.Second))
 	if _, err := conn.Read(make([]byte, 1)); err == nil {
 		t.Fatal("direct connection must be closed")
+	}
+	if srv.Snapshot().Failed != 1 {
+		t.Fatalf("failed counter: %+v", srv.Snapshot())
+	}
+}
+
+func TestServerClosesConnectionWhenAtCapacity(t *testing.T) {
+	echoLn := echoListener(t)
+	echoAddr, _ := netip.AddrFromSlice(echoLn.Addr().(*net.TCPAddr).IP)
+	echoPort := echoLn.Addr().(*net.TCPAddr).Port
+	port := freePort(t)
+	srv := NewServer(stubResolver{targets: map[string]netip.Addr{
+		"149.154.167.50": echoAddr.Unmap(),
+	}}, func(string) (uint32, string, bool) { return 1, "wg0", true }, nil)
+	srv.slots = make(chan struct{}, 1)
+	srv.lookupDst = func(net.Conn) (netip.AddrPort, error) {
+		return netip.MustParseAddrPort("149.154.167.50:" + strconv.Itoa(echoPort)), nil
+	}
+	srv.dialFn = func(ctx context.Context, _ uint32, _ string, target netip.AddrPort) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "tcp", target.String())
+	}
+	if err := srv.EnsureGroup("group-1", port); err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Stop()
+
+	first, err := net.Dial("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first.Close()
+	deadline := time.Now().Add(2 * time.Second)
+	for srv.Snapshot().Active == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if srv.Snapshot().Active != 1 {
+		t.Fatal("first relay session did not occupy the only slot")
+	}
+
+	second, err := net.Dial("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer second.Close()
+	_ = second.SetReadDeadline(time.Now().Add(time.Second))
+	if _, err := second.Read(make([]byte, 1)); err == nil {
+		t.Fatal("over-capacity connection was not closed")
+	} else {
+		var netErr net.Error
+		if errors.As(err, &netErr) && netErr.Timeout() {
+			t.Fatal("over-capacity connection remained open")
+		}
 	}
 	if srv.Snapshot().Failed != 1 {
 		t.Fatalf("failed counter: %+v", srv.Snapshot())
@@ -245,6 +335,125 @@ func TestServerNoRouteFailClosed(t *testing.T) {
 	conn.SetReadDeadline(time.Now().Add(5 * time.Second))
 	if _, err := conn.Read(make([]byte, 1)); err == nil {
 		t.Fatal("connection must be closed without route")
+	}
+}
+
+func TestServerConcurrentEnsureRemoveStop(t *testing.T) {
+	srv := NewServer(stubResolver{}, func(string) (uint32, string, bool) { return 0, "", false }, nil)
+	port := freePort(t)
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 20; j++ {
+				_ = srv.EnsureGroup("group-1", port)
+				srv.RemoveGroup("group-1")
+			}
+		}()
+	}
+	go func() {
+		time.Sleep(5 * time.Millisecond)
+		srv.Stop()
+	}()
+	wg.Wait()
+	srv.Stop()
+}
+
+func TestServerStopCancelsDial(t *testing.T) {
+	srv := NewServer(stubResolver{targets: map[string]netip.Addr{
+		"149.154.167.50": netip.MustParseAddr("192.0.2.1"),
+	}}, func(string) (uint32, string, bool) { return 1, "wg0", true }, nil)
+	port := freePort(t)
+	srv.lookupDst = func(net.Conn) (netip.AddrPort, error) {
+		return netip.MustParseAddrPort("149.154.167.50:443"), nil
+	}
+	canceled := make(chan struct{})
+	srv.dialFn = func(ctx context.Context, _ uint32, _ string, _ netip.AddrPort) (net.Conn, error) {
+		<-ctx.Done()
+		close(canceled)
+		return nil, ctx.Err()
+	}
+	if err := srv.EnsureGroup("group-1", port); err != nil {
+		t.Fatal(err)
+	}
+	conn, err := net.Dial("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	select {
+	case <-canceled:
+		t.Fatal("dial canceled before Stop")
+	case <-time.After(100 * time.Millisecond):
+	}
+	done := make(chan struct{})
+	go func() {
+		srv.Stop()
+		close(done)
+	}()
+	select {
+	case <-canceled:
+	case <-time.After(time.Second):
+		t.Fatal("Stop did not cancel in-flight dial")
+	}
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("Stop did not return after canceling in-flight dial")
+	}
+	srv.Stop()
+}
+
+func TestServerRemoveGroupCancelsDial(t *testing.T) {
+	srv := NewServer(stubResolver{targets: map[string]netip.Addr{"149.154.167.50": netip.MustParseAddr("192.0.2.1")}}, func(string) (uint32, string, bool) { return 1, "wg0", true }, nil)
+	port := freePort(t)
+	srv.lookupDst = func(net.Conn) (netip.AddrPort, error) { return netip.MustParseAddrPort("149.154.167.50:443"), nil }
+	started, canceled := make(chan struct{}), make(chan struct{})
+	srv.dialFn = func(ctx context.Context, _ uint32, _ string, _ netip.AddrPort) (net.Conn, error) {
+		close(started)
+		<-ctx.Done()
+		close(canceled)
+		return nil, ctx.Err()
+	}
+	if err := srv.EnsureGroup("group-1", port); err != nil { t.Fatal(err) }
+	defer srv.Stop()
+	conn, err := net.Dial("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
+	if err != nil { t.Fatal(err) }
+	defer conn.Close()
+	select { case <-started: case <-time.After(time.Second): t.Fatal("dial did not start") }
+	srv.RemoveGroup("group-1")
+	srv.CloseGroupConnections("group-1")
+	select { case <-canceled: case <-time.After(time.Second): t.Fatal("group removal did not cancel dial") }
+}
+
+func TestServerClosesDialResultOnError(t *testing.T) {
+	srv := NewServer(stubResolver{targets: map[string]netip.Addr{
+		"149.154.167.50": netip.MustParseAddr("192.0.2.1"),
+	}}, func(string) (uint32, string, bool) { return 1, "wg0", true }, nil)
+	port := freePort(t)
+	srv.lookupDst = func(net.Conn) (netip.AddrPort, error) {
+		return netip.MustParseAddrPort("149.154.167.50:443"), nil
+	}
+	peer, dialResult := net.Pipe()
+	defer peer.Close()
+	srv.dialFn = func(context.Context, uint32, string, netip.AddrPort) (net.Conn, error) {
+		return dialResult, errors.New("dial failed")
+	}
+	if err := srv.EnsureGroup("group-1", port); err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Stop()
+	conn, err := net.Dial("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	peer.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
+	if _, err := peer.Read(make([]byte, 1)); err == nil || (!errors.Is(err, net.ErrClosed) && !errors.Is(err, io.EOF)) {
+		t.Fatalf("dial result was not closed after dial error: %v", err)
 	}
 }
 

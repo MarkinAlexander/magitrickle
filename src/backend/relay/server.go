@@ -54,12 +54,43 @@ type groupListener struct {
 	stats Stats
 }
 
-// connRec - соединение в реестре для принудительного закрытия
-// (shutdown, отключение группы).
-type connRec struct {
-	conn     net.Conn
-	groupID  string
-	upstream bool
+// connSession owns both sockets and its cancellable dial context.
+type connSession struct {
+	groupID string
+	ctx     context.Context
+	cancel  context.CancelFunc
+	mu      sync.Mutex
+	client  net.Conn
+	upstream net.Conn
+	closed  bool
+}
+
+func (ss *connSession) setUpstream(conn net.Conn) bool {
+	ss.mu.Lock()
+	defer ss.mu.Unlock()
+	if ss.closed || ss.ctx.Err() != nil {
+		return false
+	}
+	ss.upstream = conn
+	return true
+}
+
+func (ss *connSession) close() {
+	ss.cancel()
+	ss.mu.Lock()
+	if ss.closed {
+		ss.mu.Unlock()
+		return
+	}
+	ss.closed = true
+	client, upstream := ss.client, ss.upstream
+	ss.mu.Unlock()
+	if client != nil {
+		_ = client.Close()
+	}
+	if upstream != nil {
+		_ = upstream.Close()
+	}
 }
 
 // Server - TCP listener'ы Native Relay: по одному port'у на активную
@@ -82,10 +113,13 @@ type Server struct {
 
 	mu      sync.Mutex
 	groups  map[string]*groupListener
-	conns   map[*connRec]struct{}
+	sessions map[*connSession]struct{}
 	slots   chan struct{}
 	loopWg  sync.WaitGroup // accept-loop'ы групп
 	connWg  sync.WaitGroup // обработчики соединений
+	ctx     context.Context
+	cancel  context.CancelFunc
+	stopDone chan struct{}
 	stopped bool
 }
 
@@ -94,15 +128,19 @@ func NewServer(resolver DestinationResolver, route RouteProvider, logger func(fo
 	if logger == nil {
 		logger = func(string, ...any) {}
 	}
+	ctx, cancel := context.WithCancel(context.Background())
 	return &Server{
 		Resolver:  resolver,
 		Route:     route,
 		Log:       logger,
 		groups:    map[string]*groupListener{},
-		conns:     map[*connRec]struct{}{},
+		sessions:  map[*connSession]struct{}{},
 		slots:     make(chan struct{}, maxConns),
 		lookupDst: originalDst,
 		dialFn:    dialRouted,
+		stopDone:  make(chan struct{}),
+		ctx:       ctx,
+		cancel:    cancel,
 	}
 }
 
@@ -140,10 +178,19 @@ func (s *Server) EnsureGroup(id string, port int) error {
 // закрываются CloseGroupConnections.
 func (s *Server) RemoveGroup(id string) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if g, ok := s.groups[id]; ok {
 		s.closeListenerLocked(g)
 		delete(s.groups, id)
+	}
+	var victims []*connSession
+	for ss := range s.sessions {
+		if ss.groupID == id {
+			victims = append(victims, ss)
+		}
+	}
+	s.mu.Unlock()
+	for _, ss := range victims {
+		ss.close()
 	}
 }
 
@@ -152,15 +199,15 @@ func (s *Server) RemoveGroup(id string) {
 // переиспользована другой группой, сохранение соединения небезопасно).
 func (s *Server) CloseGroupConnections(id string) {
 	s.mu.Lock()
-	var victims []*connRec
-	for rec := range s.conns {
-		if rec.groupID == id {
-			victims = append(victims, rec)
+	var victims []*connSession
+	for ss := range s.sessions {
+		if ss.groupID == id {
+			victims = append(victims, ss)
 		}
 	}
 	s.mu.Unlock()
-	for _, rec := range victims {
-		_ = rec.conn.Close()
+	for _, ss := range victims {
+		ss.close()
 	}
 }
 
@@ -172,20 +219,31 @@ func (s *Server) CloseGroupConnections(id string) {
 func (s *Server) Stop() {
 	s.mu.Lock()
 	if s.stopped {
+		done := s.stopDone
 		s.mu.Unlock()
+		if done != nil {
+			<-done
+		}
 		return
 	}
 	s.stopped = true
+	if s.cancel != nil {
+		s.cancel()
+	}
 	listeners := make([]*groupListener, 0, len(s.groups))
 	for _, g := range s.groups {
 		listeners = append(listeners, g)
 	}
 	s.groups = map[string]*groupListener{}
 	s.mu.Unlock()
+	if s.stopDone != nil {
+		defer close(s.stopDone)
+	}
 
 	for _, g := range listeners {
 		s.closeListenerLocked(g)
 	}
+	s.loopWg.Wait()
 
 	done := make(chan struct{})
 	go func() {
@@ -280,28 +338,31 @@ func (s *Server) handle(g *groupListener, conn net.Conn) {
 }
 
 func (s *Server) handleConn(g *groupListener, conn net.Conn) {
-	defer conn.Close()
 	select {
 	case s.slots <- struct{}{}:
 	default:
 		s.Stats.Failed.Add(1)
 		g.stats.Failed.Add(1)
 		s.logf("relay: лимит соединений (%d), отклонено %s", maxConns, conn.RemoteAddr())
+		_ = conn.Close()
 		return // предел соединений: отказать, не роняя роутер
 	}
 	defer func() { <-s.slots }()
 
-	rec := &connRec{conn: conn, groupID: g.id}
+	ctx, cancel := context.WithCancel(s.ctx)
+	session := &connSession{groupID: g.id, ctx: ctx, cancel: cancel, client: conn}
 	s.mu.Lock()
-	if s.stopped {
+	if s.stopped || s.groups[g.id] != g {
 		s.mu.Unlock()
+		session.close()
 		return
 	}
-	s.conns[rec] = struct{}{}
+	s.sessions[session] = struct{}{}
 	s.mu.Unlock()
 	defer func() {
+		session.close()
 		s.mu.Lock()
-		delete(s.conns, rec)
+		delete(s.sessions, session)
 		s.mu.Unlock()
 	}()
 
@@ -318,7 +379,14 @@ func (s *Server) handleConn(g *groupListener, conn net.Conn) {
 	// ТЗ §10.4: локальные адреса listener'а исключены из целей подмены -
 	// правило, покрывающее адрес роутера, не должно перенаправлять
 	// соединения к самому роутеру в relay.
-	if isLocalAddr(original.Addr()) {
+	local, err := isLocalAddr(original.Addr())
+	if err != nil {
+		s.Stats.Failed.Add(1)
+		g.stats.Failed.Add(1)
+		s.logf("relay: не удалось проверить локальный адрес %s: %v", original, err)
+		return
+	}
+	if local {
 		s.Stats.Failed.Add(1)
 		g.stats.Failed.Add(1)
 		s.logf("relay: оригинальный адрес %s - локальный адрес роутера, отклонено", original)
@@ -343,17 +411,22 @@ func (s *Server) handleConn(g *groupListener, conn net.Conn) {
 		s.logf("relay: группа %s недоступна (нет интерфейса или маршрутизации)", g.id)
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), dialTimeout)
-	upstream, err := s.dialFn(ctx, mark, device, target.Address)
+	dialCtx, cancel := context.WithTimeout(session.ctx, dialTimeout)
+	upstream, err := s.dialFn(dialCtx, mark, device, target.Address)
 	cancel()
 	if err != nil {
+		if upstream != nil {
+			_ = upstream.Close()
+		}
 		s.Stats.Failed.Add(1)
 		g.stats.Failed.Add(1)
 		s.logf("relay: подключение к %s (марка %d, %s) не удалось: %v", target.Address, mark, device, err)
 		return
 	}
-	s.registerUpstream(rec, upstream)
-	defer s.unregisterUpstream(rec, upstream)
+	if !session.setUpstream(upstream) {
+		_ = upstream.Close()
+		return
+	}
 	s.Stats.OK.Add(1)
 	g.stats.OK.Add(1)
 	s.Stats.Active.Add(1)
@@ -367,33 +440,15 @@ func (s *Server) handleConn(g *groupListener, conn net.Conn) {
 	pipeHalfClose(conn, upstream)
 }
 
-func (s *Server) registerUpstream(rec *connRec, upstream net.Conn) {
-	up := &connRec{conn: upstream, groupID: rec.groupID, upstream: true}
-	s.mu.Lock()
-	s.conns[up] = struct{}{}
-	s.mu.Unlock()
-}
-
-func (s *Server) unregisterUpstream(rec *connRec, upstream net.Conn) {
-	s.mu.Lock()
-	for r := range s.conns {
-		if r.upstream && r.conn == upstream {
-			delete(s.conns, r)
-			break
-		}
-	}
-	s.mu.Unlock()
-}
-
 func (s *Server) closeAllConns() {
 	s.mu.Lock()
-	victims := make([]*connRec, 0, len(s.conns))
-	for rec := range s.conns {
-		victims = append(victims, rec)
+	victims := make([]*connSession, 0, len(s.sessions))
+	for ss := range s.sessions {
+		victims = append(victims, ss)
 	}
 	s.mu.Unlock()
-	for _, rec := range victims {
-		_ = rec.conn.Close()
+	for _, ss := range victims {
+		ss.close()
 	}
 }
 
@@ -403,15 +458,28 @@ func (s *Server) closeAllConns() {
 // бы ещё идущий ответ).
 func pipeHalfClose(client, upstream net.Conn) {
 	var wg sync.WaitGroup
+	var closeOnce sync.Once
+	closeBoth := func() {
+		closeOnce.Do(func() {
+			_ = client.Close()
+			_ = upstream.Close()
+		})
+	}
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		_, _ = io.Copy(upstream, client)
+		if _, err := io.Copy(upstream, client); err != nil {
+			closeBoth()
+			return
+		}
 		closeWrite(upstream)
 	}()
 	go func() {
 		defer wg.Done()
-		_, _ = io.Copy(client, upstream)
+		if _, err := io.Copy(client, upstream); err != nil {
+			closeBoth()
+			return
+		}
 		closeWrite(client)
 	}()
 	wg.Wait()
@@ -445,19 +513,19 @@ func netipAddrPort(addr net.Addr) (netip.AddrPort, bool) {
 
 // isLocalAddr - адрес принадлежит самому роутеру (один syscall на
 // соединение: соединения редки и коротки по отношению к простоям).
-func isLocalAddr(addr netip.Addr) bool {
+func isLocalAddr(addr netip.Addr) (bool, error) {
 	addrs, err := net.InterfaceAddrs()
 	if err != nil {
-		return false // syscall недоступен - guard не применяем
+		return false, err
 	}
 	for _, ia := range addrs {
 		if ipnet, ok := ia.(*net.IPNet); ok {
 			if local, ok := netip.AddrFromSlice(ipnet.IP); ok {
 				if local.Unmap() == addr.Unmap() {
-					return true
+					return true, nil
 				}
 			}
 		}
 	}
-	return false
+	return false, nil
 }

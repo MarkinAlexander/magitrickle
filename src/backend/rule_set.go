@@ -4,12 +4,14 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"magitrickle/models"
+	"magitrickle/relay"
 	"magitrickle/rulesets"
 	"magitrickle/utils/intID"
 	"magitrickle/utils/netfilterTools"
@@ -33,6 +35,7 @@ type RuleSet struct {
 	ipset       *netfilterTools.IPSet
 	srcIPSet    *netfilterTools.IPSet
 	ipsetToLink *netfilterTools.IPSetToLink
+	compiledOverride []relay.CompiledRule
 }
 
 func (g *RuleSet) specFingerprint() string {
@@ -140,7 +143,7 @@ func (g *RuleSet) ConfiguredEnabled() bool {
 // перехвата). Используется enable(), syncRelay и reconcile-верификацией.
 func (g *RuleSet) OverrideActive() bool {
 	m := g.spec.Model
-	if m == nil || m.IpOverride == nil || !m.IpOverride.Enabled {
+	if !g.Enabled() || !g.ConfiguredEnabled() || m == nil || m.IpOverride == nil || !m.IpOverride.Enabled {
 		return false
 	}
 	for _, rule := range m.IpOverride.Rules {
@@ -149,6 +152,12 @@ func (g *RuleSet) OverrideActive() bool {
 		}
 	}
 	return false
+}
+
+func (g *RuleSet) compiledOverrideRules() []relay.CompiledRule {
+	g.locker.Lock()
+	defer g.locker.Unlock()
+	return append([]relay.CompiledRule(nil), g.compiledOverride...)
 }
 
 // RelayRoute - маршрутизация группы для исходящего сокета Native Relay
@@ -312,8 +321,20 @@ func (g *RuleSet) enable() error {
 	// один порт. Ошибка валидации - группа не включается с частично
 	// применённой подменой (ТЗ §13).
 	if g.OverrideActive() {
-		port := g.app.relayPortFor(g.IDValue().String())
-		if err := ipsetToLink.SetOverride(overrideSources(g.spec.Model), port); err != nil {
+		rules, err := relay.CompileRules(g.IDValue().String(), g.spec.Model.IpOverride.Rules)
+		if err != nil {
+			return fmt.Errorf("failed to compile IP Override: %w", err)
+		}
+		port, err := g.app.prepareRelayGroup(g.IDValue().String(), rules)
+		if err != nil {
+			return err
+		}
+		g.compiledOverride = rules
+		var prefixes []netip.Prefix
+		for _, rule := range rules {
+			prefixes = append(prefixes, rule.SourcePrefixValues()...)
+		}
+		if err := ipsetToLink.SetOverride(prefixes, port); err != nil {
 			return fmt.Errorf("failed to configure IP Override: %w", err)
 		}
 	}
@@ -366,6 +387,7 @@ func (g *RuleSet) Enable() error {
 	defer g.locker.Unlock()
 	if err := g.enable(); err != nil {
 		_ = g.disable()
+		g.app.removeRelayGroup(g.IDValue().String())
 		return err
 	}
 	return nil
@@ -418,6 +440,7 @@ func (g *RuleSet) disable() error {
 func (g *RuleSet) Disable() error {
 	g.locker.Lock()
 	defer g.locker.Unlock()
+	g.app.removeRelayGroup(g.IDValue().String())
 	return g.disable()
 }
 

@@ -1,9 +1,9 @@
 package magitrickle
 
 import (
+	"errors"
 	"fmt"
 
-	"magitrickle/models"
 	"magitrickle/relay"
 	"magitrickle/utils/intID"
 
@@ -71,45 +71,58 @@ func (a *App) relayPortFor(groupID string) int {
 	return port
 }
 
+// prepareRelayGroup makes listener and resolver state ready before the
+// group's Enable installs REDIRECT rules.
+func (a *App) prepareRelayGroup(groupID string, rules []relay.CompiledRule) (int, error) {
+	if a.relayServer == nil || a.relayResolver == nil {
+		return 0, errors.New("IP Override relay is not initialized")
+	}
+	port := a.relayPortFor(groupID)
+	if err := a.relayServer.EnsureGroup(groupID, port); err != nil {
+		return 0, fmt.Errorf("start relay listener for group %s: %w", groupID, err)
+	}
+	a.relayResolver.SetGroupRules(groupID, rules)
+	return port, nil
+}
+
+func (a *App) removeRelayGroup(groupID string) {
+	if a.relayServer != nil {
+		a.relayServer.RemoveGroup(groupID)
+	}
+	if a.relayResolver != nil {
+		a.relayResolver.SetGroupRules(groupID, nil)
+	}
+}
+
 // syncRelay - перестроить таблицы резолвера и listener'ы групп по
 // текущему списку групп. Идемпотентна и дёшева (несколько групп):
 // вызывается после успешного ReplaceUserGroups/отката, на старте и на
 // reconcile-тике (восстановление после починки группы). Под nfMu.
 func (a *App) syncRelay() {
-	if a.relayServer == nil {
+	if a.relayServer == nil || a.relayResolver == nil {
 		return
 	}
 	tables := make(map[string][]relay.CompiledRule)
 	active := make(map[string]int)
+	groups := make(map[string]*RuleSet)
 	for _, g := range a.ruleSetSnapshot() {
 		if !g.OverrideActive() {
 			continue
 		}
 		m := g.Model()
 		gid := m.ID.String()
-		rules, err := relay.CompileRules(gid, m.IpOverride.Rules)
-		if err != nil {
-			// конфиг уже отвалидирован на границе API; здесь - защита от
-			// ручной правки файла: группа не попадает в таблицу, её
-			// соединения отклоняются (fail closed)
-			log.Error().Err(err).Str("group", m.Name).Msg("IP Override: invalid rules, group skipped")
+		rules := g.compiledOverrideRules()
+		if len(rules) == 0 {
+			log.Error().Str("group", m.Name).Msg("IP Override: compiled rules unavailable, disabling group")
+			if err := g.Disable(); err != nil {
+				log.Error().Err(err).Str("group", m.Name).Msg("IP Override: failed to disable unready group")
+			}
 			continue
 		}
 		tables[gid] = rules
 		active[gid] = a.relayPortFor(gid)
+		groups[gid] = g
 	}
-	a.relayResolver.SetTables(tables)
-
-	// порты ушедших групп освобождаются (вернувшаяся группа возьмёт
-	// порт заново - и listener, и REDIRECT-правило согласованы, потому
-	// что читают один аллокатор)
-	a.relayPortsMu.Lock()
-	for gid := range a.relayPorts {
-		if _, ok := active[gid]; !ok {
-			delete(a.relayPorts, gid)
-		}
-	}
-	a.relayPortsMu.Unlock()
 
 	// listener'ы: снятые с группы (удалена/выключена/override выключен)
 	// закрываются вместе с соединениями - их fwmark-правила уже удалены,
@@ -118,15 +131,22 @@ func (a *App) syncRelay() {
 	for _, gs := range a.relayServer.Snapshot().Groups {
 		if _, ok := active[gs.GroupID]; !ok {
 			a.relayServer.RemoveGroup(gs.GroupID)
-			a.relayServer.CloseGroupConnections(gs.GroupID)
 		}
 	}
 	for gid, port := range active {
 		if err := a.relayServer.EnsureGroup(gid, port); err != nil {
 			log.Error().Err(err).Str("group", gid).Int("port", port).
-				Msg("IP Override: failed to start listener")
+				Msg("IP Override: failed to start listener; disabling interception")
+			if group := groups[gid]; group != nil {
+				if disableErr := group.Disable(); disableErr != nil {
+					log.Error().Err(disableErr).Str("group", gid).Msg("IP Override: failed to disable unready group")
+				}
+			}
+			delete(active, gid)
+			delete(tables, gid)
 		}
 	}
+	a.relayResolver.SetTables(tables)
 }
 
 // RelayStatus - снимок состояния relay для API (ТЗ §22): listener'ы,
@@ -145,30 +165,6 @@ func (a *App) SyncRelay() {
 	a.nfMu.Lock()
 	defer a.nfMu.Unlock()
 	a.syncRelay()
-}
-
-// overrideSources - активные исходные CIDR правил подмены группы:
-// порядок сохраняется, дубли отбрасываются, выключенные правила
-// пропускаются. Пустой список = функция выключена.
-func overrideSources(m *models.Group) []string {
-	if m == nil || m.IpOverride == nil || !m.IpOverride.Enabled {
-		return nil
-	}
-	var sources []string
-	seen := make(map[string]struct{})
-	for _, rule := range m.IpOverride.Rules {
-		if !rule.RuleOn() {
-			continue
-		}
-		for _, s := range rule.Sources {
-			if _, dup := seen[s]; dup {
-				continue
-			}
-			seen[s] = struct{}{}
-			sources = append(sources, s)
-		}
-	}
-	return sources
 }
 
 // relayStopAll - остановка сервера при shutdown демона (вызывается из

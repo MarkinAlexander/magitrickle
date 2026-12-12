@@ -282,50 +282,25 @@ func (h *Handler) PutGroup(w http.ResponseWriter, r *http.Request) {
 	}
 	groupIdx, _ := strconv.Atoi(r.Header.Get("groupIdx"))
 	groupWrapper := h.userGroups()[groupIdx]
-
-	enabled := groupWrapper.Enabled()
-	if enabled {
-		if err := groupWrapper.Disable(); err != nil {
-			utils.WriteError(w, http.StatusInternalServerError, fmt.Sprintf("failed to disable group: %v", err))
-			return
-		}
-	}
-
-	updatedGroup, err := GroupFromReq(req, groupWrapper.Model())
+	updatedGroup, err := GroupFromReq(req, cloneGroup(groupWrapper.Model()))
 	if err != nil {
 		utils.WriteError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-
-	// Rebuild whenever the final model state says enabled, not only when
-	// the runtime happened to be enabled before the request: GroupFromReq
-	// defaults Enable to true, so a single PUT can flip a disabled group's
-	// model to enabled. Skipping the rebuild left the model claiming
-	// "enabled" with no iptables chain in the runtime until the next bulk
-	// PUT or daemon restart.
-	if updatedGroup.Enable {
-		// Disable/Enable/Sync под сериализатором: не интерливимся с
-		// reconcile-тиком и bulk-PUT (шторм 09.12). Порядок джампов
-		// чинится после критической секции - окно закроет reconcile
-		if err := h.app.NFApply(func() error {
-			if err := groupWrapper.Enable(); err != nil {
-				return fmt.Errorf("failed to enable group: %w", err)
-			}
-			if err := groupWrapper.Sync(); err != nil {
-				return fmt.Errorf("failed to sync group: %w", err)
-			}
-			return nil
-		}); err != nil {
-			utils.WriteError(w, http.StatusInternalServerError, err.Error())
-			return
+	models := make([]*models.Group, 0, len(h.userGroups()))
+	for _, group := range h.userGroups() {
+		if group.Model().ID == updatedGroup.ID {
+			models = append(models, updatedGroup)
+		} else {
+			models = append(models, group.Model())
 		}
-		// ре-Enable аппендит джамп в конец live-цепочки - возвращаем
-		// группе её место в порядке конфига (приоритет, rev25)
-		h.app.EnforceGroupJumpOrder()
 	}
-	// IP Override: пересобрать listener'ы/таблицы резолвера по обновлённой
-	// модели (правила подмены могли измениться или группа выключена)
-	h.app.SyncRelay()
+	if failures := h.app.ReplaceUserGroups(models); len(failures) > 0 {
+		utils.WriteError(w, http.StatusInternalServerError,
+			fmt.Sprintf("failed to update group: %s", strings.Join(failures, "; ")))
+		return
+	}
+	h.app.EnforceGroupJumpOrder()
 	utils.WriteJson(w, http.StatusOK, RespFromGroup(updatedGroup, true))
 	if r.URL.Query().Get("save") == "true" {
 		if err := h.app.SaveConfig(); err != nil {

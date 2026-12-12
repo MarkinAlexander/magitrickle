@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"net/netip"
 	"strings"
+	"sync"
 	"sync/atomic"
 
 	"magitrickle/models"
@@ -82,11 +83,17 @@ func (c CompiledRule) SourcePrefixes() []string {
 	return out
 }
 
+// SourcePrefixValues returns canonical source prefixes for Netfilter setup.
+func (c CompiledRule) SourcePrefixValues() []netip.Prefix {
+	return append([]netip.Prefix(nil), c.sources...)
+}
+
 // Resolver - таблицы правил IP Override по группам: первое подходящее
 // активное правило группы побеждает (порядок из конфига значим, не
 // сортируется). Таблицы хранятся атомарным снимком: гонок между Sync и
 // соединениями нет, обновление не блокирует резолв.
 type Resolver struct {
+	writeMu sync.Mutex
 	tables atomic.Pointer[map[string][]CompiledRule]
 }
 
@@ -99,7 +106,27 @@ func NewResolver(tables map[string][]CompiledRule) *Resolver {
 
 // SetTables - атомарная подмена таблиц правил.
 func (r *Resolver) SetTables(tables map[string][]CompiledRule) {
+	r.writeMu.Lock()
+	defer r.writeMu.Unlock()
 	r.tables.Store(&tables)
+}
+
+// SetGroupRules atomically replaces or removes one group's compiled rules.
+func (r *Resolver) SetGroupRules(groupID string, rules []CompiledRule) {
+	r.writeMu.Lock()
+	defer r.writeMu.Unlock()
+	next := make(map[string][]CompiledRule)
+	if current := r.tables.Load(); current != nil {
+		for id, existing := range *current {
+			next[id] = existing
+		}
+	}
+	if len(rules) == 0 {
+		delete(next, groupID)
+	} else {
+		next[groupID] = append([]CompiledRule(nil), rules...)
+	}
+	r.tables.Store(&next)
 }
 
 // Resolve - назначение для оригинального адреса соединения группы

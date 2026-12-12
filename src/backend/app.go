@@ -54,9 +54,9 @@ type App struct {
 	dnsOverrider         *netfilterTools.PortRemap
 	subscriptions        []*models.Subscription
 
-	// Native Relay (IP Override): сервер и таблицы резолвера; порты
-	// listener'ов стабильны для id группы (relay_app.go). Создается в
-	// Start, при выключенном IP Override listener'ов нет.
+	// Native Relay (IP Override): сервер и таблицы резолвера; listener
+	// ports aren't recycled during this process to avoid stale conntrack
+	// redirects reaching another group's listener.
 	relayServer   *relay.Server
 	relayResolver *relay.Resolver
 	relayPorts    map[string]int
@@ -103,8 +103,14 @@ func (a *App) ClearGroups() {
 // AddGroup добавляет новую группу
 func (a *App) AddGroup(groupModel *models.Group) error {
 	a.stateMu.Lock()
-	defer a.stateMu.Unlock()
-	return a.addGroupLocked(groupModel)
+	err := a.addGroupLocked(groupModel)
+	a.stateMu.Unlock()
+	if err != nil && a.enabled.Load() {
+		// Enable may have staged an override listener before a later
+		// routing/netfilter step failed; restore the relay snapshot.
+		a.syncRelay()
+	}
+	return err
 }
 
 // NFApply выполняет fn под сериализатором netfilter-операций: обработчики

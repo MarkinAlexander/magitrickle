@@ -145,6 +145,7 @@ func (a *App) Start(ctx context.Context) (err error) {
 		if ipt == nil {
 			continue
 		}
+		ipt.RegisterChainPatch("filter", "INPUT")
 		ipt.RegisterChainPatch("filter", "FORWARD")
 		ipt.RegisterChainPatch("mangle", "PREROUTING")
 		// OUTPUT - трафик самого роутера (dns-proxy, зонды): группы

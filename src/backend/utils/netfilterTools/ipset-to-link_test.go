@@ -3,10 +3,13 @@
 package netfilterTools
 
 import (
+	"net/netip"
 	"reflect"
 	"testing"
 
 	"magitrickle/utils/iptables"
+
+	"github.com/vishvananda/netlink"
 )
 
 // helper: новый fake с зарегистрированными builtin-цепочками (как при
@@ -16,6 +19,7 @@ func newTestIPTables(proto iptables.Protocol) (*iptables.FakeIPTables, *iptables
 	ipt := iptables.NewIPTables(fake)
 	for _, tc := range [][2]string{
 		{"filter", "FORWARD"},
+		{"filter", "INPUT"},
 		{"mangle", "PREROUTING"},
 		{"mangle", "OUTPUT"},
 		{"nat", "PREROUTING"},
@@ -28,8 +32,8 @@ func newTestIPTables(proto iptables.Protocol) (*iptables.FakeIPTables, *iptables
 	return fake, ipt
 }
 
-// guard-правило ограничения источников: первое правило mangle-цепочки
-// группы, отрицательный матч по постоянному src-ипсету mt_<id>_src_4/_6
+// guard-правило ограничения источников остаётся первым в цепочке группы;
+// relay sockets are excluded once in OUTPUT, not in every group chain.
 func TestSourceGuardRule(t *testing.T) {
 	dst := &IPSet{ipsetName: "mt_0a1b2c3d"}
 	src := &IPSet{ipsetName: "mt_0a1b2c3d_src"}
@@ -43,20 +47,16 @@ func TestSourceGuardRule(t *testing.T) {
 	}
 
 	rules := fake.GetRules("mangle", "MT_0a1b2c3d")
-	if len(rules) < 5 {
+	if len(rules) != 5 {
 		t.Fatalf("mangle chain too short: %v", rules)
 	}
-	// первое правило - исключение исходящих сокетов Native Relay (ТЗ §11.2)
-	if !reflect.DeepEqual(rules[0], []string{"-m", "mark", "--mark", "0x10000000/0xf0000000", "-j", "RETURN"}) {
-		t.Fatalf("relay exclusion not first:\n got %v", rules[0])
-	}
 	want := []string{"-m", "set", "!", "--match-set", "mt_0a1b2c3d_src_4", "src", "-j", "RETURN"}
-	if !reflect.DeepEqual(rules[1], want) {
-		t.Fatalf("guard rule not second:\n got %v\nwant %v", rules[1], want)
+	if !reflect.DeepEqual(rules[0], want) {
+		t.Fatalf("source guard not first:\n got %v\nwant %v", rules[0], want)
 	}
 	// MARK идёт после guard
-	if !reflect.DeepEqual(rules[2], []string{"-m", "conntrack", "--ctdir", "REPLY", "-j", "RETURN"}) {
-		t.Fatalf("ctdir RETURN not third: %v", rules[2])
+	if !reflect.DeepEqual(rules[1], []string{"-m", "conntrack", "--ctdir", "REPLY", "-j", "RETURN"}) {
+		t.Fatalf("ctdir RETURN not second: %v", rules[1])
 	}
 
 	// v6: суффикс _6 в имени src-сета
@@ -67,13 +67,12 @@ func TestSourceGuardRule(t *testing.T) {
 	}
 	rules6 := fake6.GetRules("mangle", "MT_0a1b2c3d")
 	want6 := []string{"-m", "set", "!", "--match-set", "mt_0a1b2c3d_src_6", "src", "-j", "RETURN"}
-	if !reflect.DeepEqual(rules6[1], want6) {
-		t.Fatalf("guard rule v6 not second:\n got %v\nwant %v", rules6[1], want6)
+	if !reflect.DeepEqual(rules6[0], want6) {
+		t.Fatalf("guard rule v6 not first:\n got %v\nwant %v", rules6[0], want6)
 	}
 }
 
-// без списка источников цепочка остаётся прежней (кроме relay-исключения) -
-// guard не ставится
+// без списка источников guard не ставится
 func TestNoSourceGuardWithoutSrcSet(t *testing.T) {
 	dst := &IPSet{ipsetName: "mt_0a1b2c3d"}
 	nh := &Helper{ChainPrefix: "MT_"}
@@ -85,11 +84,11 @@ func TestNoSourceGuardWithoutSrcSet(t *testing.T) {
 	}
 
 	rules := fake.GetRules("mangle", "MT_0a1b2c3d")
-	if len(rules) != 5 {
-		t.Fatalf("mangle chain length %d, want 5: %v", len(rules), rules)
+	if len(rules) != 4 {
+		t.Fatalf("mangle chain length %d, want 4: %v", len(rules), rules)
 	}
-	if !reflect.DeepEqual(rules[1], []string{"-m", "conntrack", "--ctdir", "REPLY", "-j", "RETURN"}) {
-		t.Fatalf("second rule changed: %v", rules[1])
+	if !reflect.DeepEqual(rules[0], []string{"-m", "conntrack", "--ctdir", "REPLY", "-j", "RETURN"}) {
+		t.Fatalf("first rule changed: %v", rules[0])
 	}
 }
 
@@ -101,7 +100,13 @@ func TestOverrideRedirectRules(t *testing.T) {
 	nh := &Helper{ChainPrefix: "MT_"}
 
 	link := nh.IPSetToLink("0a1b2c3d", "nwg0", dst, nil, false)
-	link.SetOverride([]string{"149.154.175.100/32", "149.154.160.0/20"}, 9050)
+	link.SetOverride([]netip.Prefix{
+		netip.MustParsePrefix("149.154.175.100/32"),
+		netip.MustParsePrefix("149.154.175.101/32"),
+		netip.MustParsePrefix("149.154.175.100/32"),
+		netip.MustParsePrefix("149.154.160.10/20"),
+	}, 9050)
+	link.relayMark = 5432
 
 	fake, ipt := newTestIPTables(iptables.ProtocolIPv4)
 	if err := link.insertIPTablesRules(ipt); err != nil {
@@ -112,18 +117,26 @@ func TestOverrideRedirectRules(t *testing.T) {
 	if len(jump) == 0 || !reflect.DeepEqual(jump[0], []string{"-j", "MT_0a1b2c3d_ovr"}) {
 		t.Fatalf("override jump not first in nat PREROUTING: %v", jump)
 	}
+	wantOutput := [][]string{{"-m", "mark", "--mark", "5432", "-j", "ACCEPT"}, {"-j", "MT_0a1b2c3d"}}
+	if got := fake.GetRules("mangle", "OUTPUT"); !reflect.DeepEqual(got, wantOutput) {
+		t.Fatalf("relay exclusion should be one exact OUTPUT rule: got %v want %v", got, wantOutput)
+	}
 
 	rules := fake.GetRules("nat", "MT_0a1b2c3d_ovr")
-	if len(rules) != 2 {
-		t.Fatalf("override rules %d, want 2: %v", len(rules), rules)
+	if len(rules) != 3 {
+		t.Fatalf("override rules %d, want 3: %v", len(rules), rules)
 	}
 	want := []string{"-m", "mark", "--mark", "0", "-p", "tcp", "-d", "149.154.175.100/32", "-j", "REDIRECT", "--to-ports", "9050"}
 	if !reflect.DeepEqual(rules[0], want) {
 		t.Fatalf("redirect rule:\n got %v\nwant %v", rules[0], want)
 	}
-	want[7] = "149.154.160.0/20"
+	want[7] = "149.154.175.101/32"
 	if !reflect.DeepEqual(rules[1], want) {
 		t.Fatalf("redirect rule order changed:\n got %v\nwant %v", rules[1], want)
+	}
+	want[7] = "149.154.160.0/20"
+	if !reflect.DeepEqual(rules[2], want) {
+		t.Fatalf("redirect rule was not masked canonically:\n got %v\nwant %v", rules[2], want)
 	}
 
 	// очистка: анлинк PREROUTING и удаление ovr-цепочки
@@ -132,6 +145,12 @@ func TestOverrideRedirectRules(t *testing.T) {
 	}
 	if j := fake.GetRules("nat", "PREROUTING"); len(j) != 0 {
 		t.Fatalf("override jump not removed: %v", j)
+	}
+	if out := fake.GetRules("mangle", "OUTPUT"); len(out) != 0 {
+		t.Fatalf("relay OUTPUT exclusion survived disable: %v", out)
+	}
+	if rules := fake.GetRules("filter", "INPUT"); len(rules) != 0 {
+		t.Fatalf("relay INPUT guard survived disable: %v", rules)
 	}
 }
 
@@ -142,7 +161,7 @@ func TestOverrideRedirectIPv4Only(t *testing.T) {
 	nh := &Helper{ChainPrefix: "MT_"}
 
 	link := nh.IPSetToLink("0a1b2c3d", "nwg0", dst, nil, false)
-	link.SetOverride([]string{"149.154.175.100/32"}, 9050)
+	link.SetOverride([]netip.Prefix{netip.MustParsePrefix("149.154.175.100/32")}, 9050)
 
 	fake, ipt := newTestIPTables(iptables.ProtocolIPv6)
 	if err := link.insertIPTablesRules(ipt); err != nil {
@@ -160,14 +179,61 @@ func TestSetOverrideValidation(t *testing.T) {
 	nh := &Helper{ChainPrefix: "MT_"}
 	link := nh.IPSetToLink("0a1b2c3d", "nwg0", dst, nil, false)
 
-	if err := link.SetOverride([]string{"149.154.175.100/32"}, 0); err == nil {
+	if err := link.SetOverride([]netip.Prefix{netip.MustParsePrefix("149.154.175.100/32")}, 0); err == nil {
 		t.Fatal("port 0 accepted")
 	}
-	if err := link.SetOverride([]string{"not-a-cidr"}, 9050); err == nil {
-		t.Fatal("bad cidr accepted")
+	if err := link.SetOverride([]netip.Prefix{netip.Prefix{}}, 9050); err == nil {
+		t.Fatal("invalid prefix accepted")
+	}
+	if err := link.SetOverride([]netip.Prefix{netip.MustParsePrefix("149.154.175.100/32")}, 9050); err != nil {
+		t.Fatalf("compiled bare IPv4 prefix should be accepted: %v", err)
 	}
 	if err := link.SetOverride(nil, 9050); err != nil {
 		t.Fatalf("empty override should disable, got %v", err)
+	}
+}
+
+func TestMarkAllocatorRespectsExactAndMaskedRules(t *testing.T) {
+	mask := uint32(0xf0000000)
+	rules := []netlink.Rule{{Mark: 0x10000000, Mask: &mask}, {Mark: 1234}}
+	if !markMatchesExistingRule(0x1fffffff, rules) {
+		t.Fatal("mark matched by existing high-nibble mask was considered free")
+	}
+	if markMatchesExistingRule(0x20000000, rules) {
+		t.Fatal("unmatched mark was considered occupied")
+	}
+	if !markMatchesExistingRule(1234, rules) {
+		t.Fatal("exact existing mark was considered free")
+	}
+}
+
+func TestOverrideListenerInputGuard(t *testing.T) {
+	dst := &IPSet{ipsetName: "mt_0a1b2c3d"}
+	nh := &Helper{ChainPrefix: "MT_"}
+	link := nh.IPSetToLink("0a1b2c3d", "nwg0", dst, nil, false)
+	link.mark = 123
+	link.SetOverride([]netip.Prefix{netip.MustParsePrefix("149.154.160.0/20"), netip.MustParsePrefix("149.154.175.100/32")}, 9050)
+	fake, ipt := newTestIPTables(iptables.ProtocolIPv4)
+	if err := link.insertIPTablesRules(ipt); err != nil { t.Fatal(err) }
+	want := [][]string{
+		{"-p", "tcp", "--dport", "9050", "-m", "mark", "--mark", "123", "-m", "conntrack", "--ctorigdst", "149.154.160.0/20", "-j", "ACCEPT"},
+		{"-p", "tcp", "--dport", "9050", "-m", "mark", "--mark", "123", "-m", "conntrack", "--ctorigdst", "149.154.175.100/32", "-j", "ACCEPT"},
+		{"-p", "tcp", "--dport", "9050", "-j", "DROP"},
+	}
+	if got := fake.GetRules("filter", "INPUT"); !reflect.DeepEqual(got, [][]string{{"-j", "MT_0a1b2c3d_relay"}}) {
+		t.Fatalf("INPUT listener guard jump: %v", got)
+	}
+	if got := fake.GetRules("filter", "MT_0a1b2c3d_relay"); !reflect.DeepEqual(got, want) {
+		t.Fatalf("listener guard chain:\n got %v\nwant %v", got, want)
+	}
+	fake6, ipt6 := newTestIPTables(iptables.ProtocolIPv6)
+	link6 := nh.IPSetToLink("0a1b2c3d", "nwg0", dst, nil, false)
+	link6.SetOverride([]netip.Prefix{netip.MustParsePrefix("149.154.160.0/20")}, 9050)
+	if err := link6.insertIPTablesRules(ipt6); err != nil {
+		t.Fatal(err)
+	}
+	if got := fake6.GetRules("filter", "MT_0a1b2c3d_relay"); !reflect.DeepEqual(got, [][]string{{"-p", "tcp", "--dport", "9050", "-j", "DROP"}}) {
+		t.Fatalf("direct IPv6 relay input not blocked: %v", got)
 	}
 }
 
