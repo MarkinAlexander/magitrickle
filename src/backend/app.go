@@ -12,6 +12,7 @@ import (
 	groupruntime "magitrickle/groups"
 	"magitrickle/internal/interfaces"
 	"magitrickle/models"
+	"magitrickle/relay"
 	"magitrickle/utils/dnsMITMProxy"
 	"magitrickle/utils/intID"
 	"magitrickle/utils/netfilterTools"
@@ -52,6 +53,14 @@ type App struct {
 	subscriptionRuleSets []*RuleSet
 	dnsOverrider         *netfilterTools.PortRemap
 	subscriptions        []*models.Subscription
+
+	// Native Relay (IP Override): сервер и таблицы резолвера; порты
+	// listener'ов стабильны для id группы (relay_app.go). Создается в
+	// Start, при выключенном IP Override listener'ов нет.
+	relayServer   *relay.Server
+	relayResolver *relay.Resolver
+	relayPorts    map[string]int
+	relayPortsMu  sync.Mutex
 }
 
 // New создаёт новый экземпляр App
@@ -140,6 +149,14 @@ func (a *App) replaceUserGroupsNF(newModels []*models.Group) (failures []string)
 				}
 				dup[r.ID] = struct{}{}
 			}
+			// IP Override: каноническая конфигурация валидируется на
+			// границе API (ТЗ §13/§14.2) - некорректные правила отклоняют
+			// весь батч, частично применённая подмена не публикуется
+			if m.IpOverride != nil && m.IpOverride.Enabled {
+				if _, err := relay.CompileRules(m.ID.String(), m.IpOverride.Rules); err != nil {
+					bad = append(bad, fmt.Sprintf("%q: IP Override: %v", m.Name, err))
+				}
+			}
 		}
 		return bad
 	}
@@ -206,6 +223,10 @@ func (a *App) replaceUserGroupsNF(newModels []*models.Group) (failures []string)
 				failures = append(failures, fmt.Sprintf("%q: %v", grp.DisplayName(), err))
 			}
 		}
+		// listener'ы и таблицы резолвера relay - один раз на весь батч
+		// (после включения всех групп, иначе промежуточный syncRelay
+		// снимал бы listener'ы ещё не включённых relay-групп)
+		a.syncRelay()
 	}
 	if len(failures) > 0 {
 		// откат к прежнему списку: как в прежнем PutGroups, батч атомарен
@@ -232,6 +253,9 @@ func (a *App) replaceUserGroupsNF(newModels []*models.Group) (failures []string)
 					log.Error().Err(err).Str("group", g.DisplayName()).Msg("rollback: failed to sync group")
 				}
 			}
+			// откат вернул прежний список - relay-состояние пересобирается
+			// из него же (listener'ы снятых групп восстанавливаются)
+			a.syncRelay()
 		}
 	}
 	return failures

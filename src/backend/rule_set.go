@@ -135,6 +135,34 @@ func (g *RuleSet) ConfiguredEnabled() bool {
 	return g.spec.Enable
 }
 
+// OverrideActive - IP Override включён и есть хотя бы одно активное
+// правило (Enabled без правил = функция выключена: ни listener'ов, ни
+// перехвата). Используется enable(), syncRelay и reconcile-верификацией.
+func (g *RuleSet) OverrideActive() bool {
+	m := g.spec.Model
+	if m == nil || m.IpOverride == nil || !m.IpOverride.Enabled {
+		return false
+	}
+	for _, rule := range m.IpOverride.Rules {
+		if rule.RuleOn() && len(rule.Sources) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// RelayRoute - маршрутизация группы для исходящего сокета Native Relay
+// (relay-марка + интерфейс). ok=false - группа не включена или
+// маршрутизация недоступна: relay не звонит (fail closed, ТЗ §11.3).
+func (g *RuleSet) RelayRoute() (mark uint32, device string, ok bool) {
+	g.locker.Lock()
+	defer g.locker.Unlock()
+	if g.ipsetToLink == nil {
+		return 0, "", false
+	}
+	return g.ipsetToLink.RelayRoute()
+}
+
 func (g *RuleSet) addIPv4Subnet(subnet netfilterTools.IPv4Subnet, ttl netfilterTools.IPSetTimeout) error {
 	return g.ipset.AddIPv4Subnet(subnet, ttl)
 }
@@ -278,6 +306,17 @@ func (g *RuleSet) enable() error {
 	}
 	ipset := g.app.nfHelper.IPSet(g.RuntimeKey())
 	ipsetToLink := g.app.nfHelper.IPSetToLink(g.RuntimeKey(), g.RouteInterface(), ipset, srcIPSet, g.localOnly())
+	// IP Override: настройка перехвата ДО Enable (relay-марка и
+	// fwmark-правило назначаются внутри Enable). Порт стабилен для
+	// группы (аллокатор App): listener и REDIRECT-правило ссылаются на
+	// один порт. Ошибка валидации - группа не включается с частично
+	// применённой подменой (ТЗ §13).
+	if g.OverrideActive() {
+		port := g.app.relayPortFor(g.IDValue().String())
+		if err := ipsetToLink.SetOverride(overrideSources(g.spec.Model), port); err != nil {
+			return fmt.Errorf("failed to configure IP Override: %w", err)
+		}
+	}
 	if err := ipsetToLink.ClearIfDisabled(); err != nil {
 		return fmt.Errorf("failed to clear iptables: %w", err)
 	}

@@ -84,6 +84,11 @@ func (a *App) reconcileOnce() {
 	// (3) порядок джампов = приоритет групп (rev25): ре-инабл выше мог
 	// увести джамп в конец; чиним и прочий дрейф (no-op без расхождения)
 	a.enforceGroupJumpOrderNF(live4, live4ok)
+
+	// (4) relay: listener'ы и таблицы резолвера по текущему списку
+	// групп (идемпотентно; покрывает восстановление после ре-инабла
+	// группы и после ручных правок конфига)
+	a.syncRelay()
 }
 
 // liveRulesSnapshot читает live-iptables один раз (nil IPT - nil, false).
@@ -126,6 +131,19 @@ func (a *App) groupHooksPresentLive(g *RuleSet, live map[string]map[string][]ipt
 	for _, t := range []string{"filter", "mangle", "nat"} {
 		// ключ существует даже для пустой цепочки (парсер ":"-строк)
 		if _, exists := live[t][chainName]; !exists {
+			return false
+		}
+	}
+	// IP Override группы: джамп перехвата в nat PREROUTING и ovr-цепочка
+	// верифицируются как основные хуки (стёртые ndm -> ре-инабл группы,
+	// которая переставляет и REDIRECT-правила). Только для включённой
+	// IPv4: при DisableIPv4 ovr-цепочки нет по дизайну.
+	if g.OverrideActive() && a.nfHelper.IPTables4 != nil {
+		ovrChain := chainName + "_ovr"
+		if !tableHasJump(live["nat"], "PREROUTING", ovrChain) {
+			return false
+		}
+		if _, exists := live["nat"][ovrChain]; !exists {
 			return false
 		}
 	}

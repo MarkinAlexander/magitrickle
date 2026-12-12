@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"magitrickle/models"
+	"magitrickle/relay"
 	"magitrickle/utils/dnsMITMProxy"
 	"magitrickle/utils/intID"
 	"magitrickle/utils/netfilterTools"
@@ -88,6 +89,12 @@ type Main interface {
 	// порядка конфига (приоритет групп: первый совпавший выигрывает, rev25);
 	// без дрейфа - no-op.
 	EnforceGroupJumpOrder()
+	// SyncRelay - пересобрать listener'ы и таблицы резолвера Native
+	// Relay по текущему списку групп (после одиночных изменений групп
+	// вне bulk-PUT). Под nfMu.
+	SyncRelay()
+	// RelayStatus - снимок состояния Native Relay для API (ТЗ §22).
+	RelayStatus() relay.ServerStatus
 	Start(ctx context.Context) (err error)
 }
 

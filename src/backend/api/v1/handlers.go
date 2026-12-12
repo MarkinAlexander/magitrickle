@@ -13,6 +13,7 @@ import (
 	"magitrickle/app"
 	"magitrickle/constant"
 	"magitrickle/models"
+	"magitrickle/relay"
 	"magitrickle/utils/intID"
 
 	"github.com/rs/zerolog/log"
@@ -228,6 +229,9 @@ func (h *Handler) CreateGroup(w http.ResponseWriter, r *http.Request) {
 		utils.WriteError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	// listener/IP Override - после добавления группы (созданная группа
+	// могла быть relay-группой)
+	h.app.SyncRelay()
 	utils.WriteJson(w, http.StatusOK, RespFromGroup(group, true))
 	if r.URL.Query().Get("save") == "true" {
 		if err := h.app.SaveConfig(); err != nil {
@@ -319,6 +323,9 @@ func (h *Handler) PutGroup(w http.ResponseWriter, r *http.Request) {
 		// группе её место в порядке конфига (приоритет, rev25)
 		h.app.EnforceGroupJumpOrder()
 	}
+	// IP Override: пересобрать listener'ы/таблицы резолвера по обновлённой
+	// модели (правила подмены могли измениться или группа выключена)
+	h.app.SyncRelay()
 	utils.WriteJson(w, http.StatusOK, RespFromGroup(updatedGroup, true))
 	if r.URL.Query().Get("save") == "true" {
 		if err := h.app.SaveConfig(); err != nil {
@@ -354,11 +361,26 @@ func (h *Handler) DeleteGroup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	h.app.RemoveGroupByID(groupWrapper.Model().ID)
+	// listener и соединения удалённой relay-группы снимаются
+	h.app.SyncRelay()
 	if r.URL.Query().Get("save") == "true" {
 		if err := h.app.SaveConfig(); err != nil {
 			log.Error().Err(err).Msg("failed to save config file")
 		}
 	}
+}
+
+// RelayStatus
+//
+//	@Summary		Состояние Native Relay (IP Override)
+//	@Description	Listener'ы, порты и счётчики по группам. При выключенном IP Override - Running=false и пустой список групп.
+//	@Tags			system
+//	@Produce		json
+//	@Success		200	{object}	relay.ServerStatus
+//	@Router			/api/v1/relay/status [get]
+func (h *Handler) RelayStatus(w http.ResponseWriter, r *http.Request) {
+	var status relay.ServerStatus = h.app.RelayStatus()
+	utils.WriteJson(w, http.StatusOK, status)
 }
 
 // GetRules

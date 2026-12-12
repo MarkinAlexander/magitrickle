@@ -134,6 +134,13 @@ func (a *App) Start(ctx context.Context) (err error) {
 	}
 	a.nfHelper = nfh
 
+	// Native Relay: сервер и таблицы резолвера. Listener'ы поднимаются
+	// syncRelay только для групп с активным IP Override; при выключенной
+	// функции - ни listener'ов, ни фоновых циклов (ТЗ §21). Остановка -
+	// после снятия правил перехвата (LIFO defer'ов ниже).
+	a.startRelay()
+	defer a.relayStopAll()
+
 	for _, ipt := range []*iptables.IPTables{a.nfHelper.IPTables4, a.nfHelper.IPTables6} {
 		if ipt == nil {
 			continue
@@ -234,6 +241,9 @@ func (a *App) Start(ctx context.Context) (err error) {
 	if len(bootErrs) > 0 {
 		log.Warn().Int("failed_groups", len(bootErrs)).Msg("some groups failed at start; reconcile loop will repair them")
 	}
+	// listener'ы и таблицы резолвера relay - после включения групп
+	// (восстановление IP Override после перезапуска, ТЗ §24.2.4)
+	a.syncRelay()
 	defer func() {
 		for _, group := range a.ruleSetSnapshot() {
 			_ = group.Disable()
