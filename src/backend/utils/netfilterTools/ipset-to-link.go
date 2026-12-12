@@ -18,6 +18,18 @@ import (
 
 const Blackhole = "blackhole"
 
+const (
+	// RelayMarkBase - начало выделенного диапазона марок исходящих
+	// сокетов Native Relay. Сокет с маркой из диапазона исключён из
+	// реклассификации групп (RETURN первым правилом цепочек группы,
+	// ТЗ §11.2) и маршрутизируется fwmark-правилом relay-марки в
+	// policy-таблицу группы (исходящий сокет не теряет привязку к
+	// таблице и не уходит через чужой интерфейс).
+	RelayMarkBase = uint32(0x10000000)
+	// relayMarkMask - маска матча диапазона марок relay.
+	relayMarkMask = uint32(0xF0000000)
+)
+
 type IPSetToLink struct {
 	enabled atomic.Bool
 	locker  sync.Mutex
@@ -35,6 +47,63 @@ type IPSetToLink struct {
 	ip6Rule   *netlink.Rule
 	ip4Route  [2]*netlink.Route
 	ip6Route  [2]*netlink.Route
+
+	// IP Override (ТЗ §9-§11): исходные CIDR активных правил подмены и
+	// порт listener'а группы. Пустые CIDR / relayPort==0 - функция
+	// выключена: правил перехвата, relay-марки и fwmark-правила нет.
+	overrideCIDRs []string
+	relayPort     int
+	relayMark     uint32
+	ovrRule4      *netlink.Rule
+	ovrRule6      *netlink.Rule
+}
+
+// SetOverride настраивает IP Override группы: исходные CIDR активных
+// правил подмены и порт listener'а. Вызывается ДО Enable(): марка и
+// fwmark-правило relay-марки назначаются внутри Enable. Валидирует
+// правила целиком (ТЗ §13: не публиковать частично применённую
+// конфигурацию); пустой список выключает функцию.
+func (r *IPSetToLink) SetOverride(cidrs []string, port int) error {
+	if len(cidrs) == 0 {
+		r.locker.Lock()
+		defer r.locker.Unlock()
+		r.overrideCIDRs, r.relayPort = nil, 0
+		return nil
+	}
+	if port <= 0 {
+		return fmt.Errorf("invalid relay port %d", port)
+	}
+	prefixes := make([]string, 0, len(cidrs))
+	for _, c := range cidrs {
+		_, ipNet, err := net.ParseCIDR(c)
+		if err != nil {
+			return fmt.Errorf("invalid override source %q: %w", c, err)
+		}
+		prefixes = append(prefixes, ipNet.String())
+	}
+	r.locker.Lock()
+	defer r.locker.Unlock()
+	r.overrideCIDRs = prefixes
+	r.relayPort = port
+	return nil
+}
+
+// overrideActive - IP Override группы включён и готов к перехвату.
+func (r *IPSetToLink) overrideActive() bool {
+	return len(r.overrideCIDRs) > 0 && r.relayPort > 0
+}
+
+// RelayRoute - маршрутизация исходящего сокета relay группы: выделенная
+// марка (fwmark -> policy-таблица группы) и системный интерфейс
+// (SO_BINDTODEVICE). ok=false - группа выключена, IP Override не
+// настроен или интерфейс blackhole: relay не звонит (fail closed).
+func (r *IPSetToLink) RelayRoute() (mark uint32, iface string, ok bool) {
+	r.locker.Lock()
+	defer r.locker.Unlock()
+	if !r.enabled.Load() || r.relayMark == 0 || r.ifaceName == Blackhole {
+		return 0, "", false
+	}
+	return r.relayMark, r.ifaceName, true
 }
 
 func (r *IPSetToLink) insertIPTablesRules(ipt *iptables.IPTables) error {
@@ -77,6 +146,20 @@ func (r *IPSetToLink) insertIPTablesRules(ipt *iptables.IPTables) error {
 	err = ipt.RegisterChainOverride("mangle", r.chainName)
 	if err != nil {
 		return fmt.Errorf("failed to create chain: %w", err)
+	}
+
+	// Исходящие сокеты Native Relay (марка из выделенного диапазона) не
+	// реклассифицируются: они уже несут маршрутизацию группы, а чужая
+	// MARK увела бы их через другой интерфейс или в main-таблицу (ТЗ
+	// §11.2). Правило стоит в цепочках ВСЕХ групп: relay-сокет одной
+	// группы иначе мог бы получить марку другой при пересечении адресов.
+	// RETURN выходит из цепочки группы, обход OTHER-OUTPUT-правил и
+	// обычная маршрутизация роутера не затрагиваются.
+	err = ipt.Append("mangle", r.chainName,
+		"-m", "mark", "--mark", fmt.Sprintf("%#x/%#x", RelayMarkBase, relayMarkMask),
+		"-j", "RETURN")
+	if err != nil {
+		return fmt.Errorf("failed to append relay exclusion rule: %w", err)
 	}
 
 	// ограничение источников группы: первое правило возвращает пакеты с
@@ -164,6 +247,38 @@ func (r *IPSetToLink) insertIPTablesRules(ipt *iptables.IPTables) error {
 		return fmt.Errorf("failed to append rule to POSTROUTING: %w", err)
 	}
 
+	/*
+		NAT Prerouting - IP Override (ТЗ §10)
+
+		REDIRECT перехвата соединений группы с активными правилами
+		подмены. Джамп ставится В НАЧАЛО nat PREROUTING: на Keenetic
+		REDIRECT должен исполниться до завершающих verdict цепочек NDM
+		(проверено live, docs/native-relay.md). Матчи: марка победившей
+		группы (классификация mangle PREROUTING уже прошла - приоритет
+		и ограничения источников учтены) + исходный CIDR правила + TCP
+		(UDP - этап 2). Пакеты без совпадения идут обычной маршрутизацией.
+	*/
+	if r.overrideActive() && ipt.Proto() == iptables.ProtocolIPv4 {
+		ovrChain := r.chainName + "_ovr"
+		err = ipt.RegisterChainOverride("nat", ovrChain)
+		if err != nil {
+			return fmt.Errorf("failed to create override chain: %w", err)
+		}
+		for _, cidr := range r.overrideCIDRs {
+			err = ipt.Append("nat", ovrChain,
+				"-m", "mark", "--mark", markStr,
+				"-p", "tcp", "-d", cidr,
+				"-j", "REDIRECT", "--to-ports", strconv.Itoa(r.relayPort))
+			if err != nil {
+				return fmt.Errorf("failed to append override redirect rule: %w", err)
+			}
+		}
+		err = ipt.Insert("nat", "PREROUTING", 1, "-j", ovrChain)
+		if err != nil {
+			return fmt.Errorf("failed to insert override jump: %w", err)
+		}
+	}
+
 	err = ipt.Commit()
 	if err != nil {
 		return fmt.Errorf("failed to commit iptables rules: %w", err)
@@ -225,6 +340,18 @@ func (r *IPSetToLink) deleteIPTablesRules(ipt *iptables.IPTables) error {
 		errs = append(errs, fmt.Errorf("failed to unlinking chain: %w", err))
 	}
 
+	// IP Override: анлинк и удаление перехвата (если функция была настроена)
+	if r.overrideActive() && ipt.Proto() == iptables.ProtocolIPv4 {
+		err = ipt.Delete("nat", "PREROUTING", "-j", r.chainName+"_ovr")
+		if err != nil {
+			errs = append(errs, fmt.Errorf("failed to unlinking override chain: %w", err))
+		}
+		err = ipt.RegisterChainDelete("nat", r.chainName+"_ovr")
+		if err != nil {
+			errs = append(errs, fmt.Errorf("failed to delete override chain: %w", err))
+		}
+	}
+
 	err = ipt.Commit()
 	if err != nil {
 		errs = append(errs, fmt.Errorf("failed to commit iptables rules: %w", err))
@@ -259,6 +386,34 @@ func (r *IPSetToLink) insertIPRule() error {
 		r.ip6Rule = rule
 	}
 
+	// fwmark-правило relay-марки: исходящие сокеты Native Relay
+	// маршрутизируются в policy-таблицу группы своей выделенной маркой
+	// (обе семьи: relay может звонить на IPv6-цели подмены)
+	if r.relayMark != 0 {
+		if r.nh.IPTables4 != nil {
+			rule := netlink.NewRule()
+			rule.Mark = r.relayMark
+			rule.Table = r.table
+			rule.Family = nl.FAMILY_V4
+			_ = netlink.RuleDel(rule)
+			if err := netlink.RuleAdd(rule); err != nil {
+				return fmt.Errorf("error while mapping relay mark to table: %w", err)
+			}
+			r.ovrRule4 = rule
+		}
+		if r.nh.IPTables6 != nil {
+			rule := netlink.NewRule()
+			rule.Mark = r.relayMark
+			rule.Table = r.table
+			rule.Family = nl.FAMILY_V6
+			_ = netlink.RuleDel(rule)
+			if err := netlink.RuleAdd(rule); err != nil {
+				return fmt.Errorf("error while mapping relay mark v6 to table: %w", err)
+			}
+			r.ovrRule6 = rule
+		}
+	}
+
 	return nil
 }
 
@@ -280,6 +435,16 @@ func (r *IPSetToLink) deleteIPRule() error {
 		}
 		r.ip6Rule = nil
 	}
+
+	for _, rule := range []*netlink.Rule{r.ovrRule4, r.ovrRule6} {
+		if rule == nil {
+			continue
+		}
+		if err := netlink.RuleDel(rule); err != nil && !errors.Is(err, unix.ENOENT) {
+			errs = append(errs, fmt.Errorf("error while deleting relay rule: %w", err))
+		}
+	}
+	r.ovrRule4, r.ovrRule6 = nil, nil
 
 	return errors.Join(errs...)
 }
@@ -469,6 +634,27 @@ func (r *IPSetToLink) getUnusedMarkAndTable() (idx uint32, err error) {
 	return idx, nil
 }
 
+// getUnusedRelayMark - свободная марка из диапазона Native Relay:
+// занятые marks видны по fwmark-правилам (свои и чужих групп).
+func (r *IPSetToLink) getUnusedRelayMark() (uint32, error) {
+	rules, err := netlink.RuleList(nl.FAMILY_ALL)
+	if err != nil {
+		return 0, fmt.Errorf("error while getting rules: %w", err)
+	}
+	used := make(map[uint32]struct{})
+	for _, rule := range rules {
+		if rule.Mark >= RelayMarkBase {
+			used[rule.Mark] = struct{}{}
+		}
+	}
+	for mark := uint32(RelayMarkBase); mark < 0x7ffffffe; mark++ {
+		if _, ok := used[mark]; !ok {
+			return mark, nil
+		}
+	}
+	return 0, errors.New("no free relay mark")
+}
+
 func (r *IPSetToLink) enable() error {
 	if !r.enabled.CompareAndSwap(false, true) {
 		return nil
@@ -480,6 +666,17 @@ func (r *IPSetToLink) enable() error {
 		return err
 	}
 	r.mark, r.table = idx, int(idx)
+
+	// IP Override: выделенная марка исходящих сокетов relay (диапазон
+	// RelayMarkBase) + fwmark-правило в policy-таблицу группы: сокет не
+	// реклассифицируется и не теряет привязку к таблице группы (ТЗ §11).
+	if r.overrideActive() {
+		relayMark, err := r.getUnusedRelayMark()
+		if err != nil {
+			return err
+		}
+		r.relayMark = relayMark
+	}
 
 	err = r.insertIPRule()
 	if err != nil {

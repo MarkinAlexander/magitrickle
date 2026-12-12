@@ -18,6 +18,7 @@ func newTestIPTables(proto iptables.Protocol) (*iptables.FakeIPTables, *iptables
 		{"filter", "FORWARD"},
 		{"mangle", "PREROUTING"},
 		{"mangle", "OUTPUT"},
+		{"nat", "PREROUTING"},
 		{"nat", "POSTROUTING"},
 	} {
 		if err := ipt.RegisterChainPatch(tc[0], tc[1]); err != nil {
@@ -42,16 +43,20 @@ func TestSourceGuardRule(t *testing.T) {
 	}
 
 	rules := fake.GetRules("mangle", "MT_0a1b2c3d")
-	if len(rules) < 4 {
+	if len(rules) < 5 {
 		t.Fatalf("mangle chain too short: %v", rules)
 	}
+	// первое правило - исключение исходящих сокетов Native Relay (ТЗ §11.2)
+	if !reflect.DeepEqual(rules[0], []string{"-m", "mark", "--mark", "0x10000000/0xf0000000", "-j", "RETURN"}) {
+		t.Fatalf("relay exclusion not first:\n got %v", rules[0])
+	}
 	want := []string{"-m", "set", "!", "--match-set", "mt_0a1b2c3d_src_4", "src", "-j", "RETURN"}
-	if !reflect.DeepEqual(rules[0], want) {
-		t.Fatalf("guard rule not first in mangle chain:\n got %v\nwant %v", rules[0], want)
+	if !reflect.DeepEqual(rules[1], want) {
+		t.Fatalf("guard rule not second:\n got %v\nwant %v", rules[1], want)
 	}
 	// MARK идёт после guard
-	if !reflect.DeepEqual(rules[1], []string{"-m", "conntrack", "--ctdir", "REPLY", "-j", "RETURN"}) {
-		t.Fatalf("ctdir RETURN not second: %v", rules[1])
+	if !reflect.DeepEqual(rules[2], []string{"-m", "conntrack", "--ctdir", "REPLY", "-j", "RETURN"}) {
+		t.Fatalf("ctdir RETURN not third: %v", rules[2])
 	}
 
 	// v6: суффикс _6 в имени src-сета
@@ -62,12 +67,13 @@ func TestSourceGuardRule(t *testing.T) {
 	}
 	rules6 := fake6.GetRules("mangle", "MT_0a1b2c3d")
 	want6 := []string{"-m", "set", "!", "--match-set", "mt_0a1b2c3d_src_6", "src", "-j", "RETURN"}
-	if !reflect.DeepEqual(rules6[0], want6) {
-		t.Fatalf("guard rule v6 not first:\n got %v\nwant %v", rules6[0], want6)
+	if !reflect.DeepEqual(rules6[1], want6) {
+		t.Fatalf("guard rule v6 not second:\n got %v\nwant %v", rules6[1], want6)
 	}
 }
 
-// без списка источников цепочка остаётся ровно прежней - guard не ставится
+// без списка источников цепочка остаётся прежней (кроме relay-исключения) -
+// guard не ставится
 func TestNoSourceGuardWithoutSrcSet(t *testing.T) {
 	dst := &IPSet{ipsetName: "mt_0a1b2c3d"}
 	nh := &Helper{ChainPrefix: "MT_"}
@@ -79,11 +85,89 @@ func TestNoSourceGuardWithoutSrcSet(t *testing.T) {
 	}
 
 	rules := fake.GetRules("mangle", "MT_0a1b2c3d")
-	if len(rules) != 4 {
-		t.Fatalf("mangle chain length %d, want 4: %v", len(rules), rules)
+	if len(rules) != 5 {
+		t.Fatalf("mangle chain length %d, want 5: %v", len(rules), rules)
 	}
-	if !reflect.DeepEqual(rules[0], []string{"-m", "conntrack", "--ctdir", "REPLY", "-j", "RETURN"}) {
-		t.Fatalf("first rule changed: %v", rules[0])
+	if !reflect.DeepEqual(rules[1], []string{"-m", "conntrack", "--ctdir", "REPLY", "-j", "RETURN"}) {
+		t.Fatalf("second rule changed: %v", rules[1])
+	}
+}
+
+// IP Override: REDIRECT-правила матчат марку победившей группы +
+// исходный CIDR + TCP (UDP не перехватывается), джамп в nat PREROUTING
+// ставится в начало (Keenetic: до завершающих verdict цепочек NDM)
+func TestOverrideRedirectRules(t *testing.T) {
+	dst := &IPSet{ipsetName: "mt_0a1b2c3d"}
+	nh := &Helper{ChainPrefix: "MT_"}
+
+	link := nh.IPSetToLink("0a1b2c3d", "nwg0", dst, nil, false)
+	link.SetOverride([]string{"149.154.175.100/32", "149.154.160.0/20"}, 9050)
+
+	fake, ipt := newTestIPTables(iptables.ProtocolIPv4)
+	if err := link.insertIPTablesRules(ipt); err != nil {
+		t.Fatalf("insertIPTablesRules: %v", err)
+	}
+
+	jump := fake.GetRules("nat", "PREROUTING")
+	if len(jump) == 0 || !reflect.DeepEqual(jump[0], []string{"-j", "MT_0a1b2c3d_ovr"}) {
+		t.Fatalf("override jump not first in nat PREROUTING: %v", jump)
+	}
+
+	rules := fake.GetRules("nat", "MT_0a1b2c3d_ovr")
+	if len(rules) != 2 {
+		t.Fatalf("override rules %d, want 2: %v", len(rules), rules)
+	}
+	want := []string{"-m", "mark", "--mark", "0", "-p", "tcp", "-d", "149.154.175.100/32", "-j", "REDIRECT", "--to-ports", "9050"}
+	if !reflect.DeepEqual(rules[0], want) {
+		t.Fatalf("redirect rule:\n got %v\nwant %v", rules[0], want)
+	}
+	want[7] = "149.154.160.0/20"
+	if !reflect.DeepEqual(rules[1], want) {
+		t.Fatalf("redirect rule order changed:\n got %v\nwant %v", rules[1], want)
+	}
+
+	// очистка: анлинк PREROUTING и удаление ovr-цепочки
+	if err := link.deleteIPTablesRules(ipt); err != nil {
+		t.Fatalf("deleteIPTablesRules: %v", err)
+	}
+	if j := fake.GetRules("nat", "PREROUTING"); len(j) != 0 {
+		t.Fatalf("override jump not removed: %v", j)
+	}
+}
+
+// IPv6-группа не получает ovr-цепочку: оригинальные адреса подмены первой
+// версии - IPv4, REDIRECT по IPv6-целям не нужен (этап FakeIP/UDP)
+func TestOverrideRedirectIPv4Only(t *testing.T) {
+	dst := &IPSet{ipsetName: "mt_0a1b2c3d"}
+	nh := &Helper{ChainPrefix: "MT_"}
+
+	link := nh.IPSetToLink("0a1b2c3d", "nwg0", dst, nil, false)
+	link.SetOverride([]string{"149.154.175.100/32"}, 9050)
+
+	fake, ipt := newTestIPTables(iptables.ProtocolIPv6)
+	if err := link.insertIPTablesRules(ipt); err != nil {
+		t.Fatalf("insertIPTablesRules v6: %v", err)
+	}
+	if r := fake.GetRules("nat", "MT_0a1b2c3d_ovr"); len(r) != 0 {
+		t.Fatalf("v6 group got override chain: %v", r)
+	}
+}
+
+// SetOverride валидирует правила до применения (ТЗ §13: не публиковать
+// частично применённую конфигурацию)
+func TestSetOverrideValidation(t *testing.T) {
+	dst := &IPSet{ipsetName: "mt_0a1b2c3d"}
+	nh := &Helper{ChainPrefix: "MT_"}
+	link := nh.IPSetToLink("0a1b2c3d", "nwg0", dst, nil, false)
+
+	if err := link.SetOverride([]string{"149.154.175.100/32"}, 0); err == nil {
+		t.Fatal("port 0 accepted")
+	}
+	if err := link.SetOverride([]string{"not-a-cidr"}, 9050); err == nil {
+		t.Fatal("bad cidr accepted")
+	}
+	if err := link.SetOverride(nil, 9050); err != nil {
+		t.Fatalf("empty override should disable, got %v", err)
 	}
 }
 
