@@ -107,7 +107,8 @@ ipOverride:
 существующую конфигурацию (nil-семантика); пустой список правил выключает
 функцию. Функция выключена по умолчанию.
 
-- `GET /api/v1/relay/status` - `{Running, Listeners[{Group, Port, Active, OK, Failed}]}`.
+- `GET /api/v1/relay/status` - `{Running, Active, OK, Failed, Groups[{GroupId, Port, Active, OK, Failed}]}`
+  (суммарные счётчики всех групп + GroupStatus по каждой группе).
 - Версия сборки: `constant.Version` из git-тега (`0.8.2-revN-mawg-dev`);
   поддержка IP Override - rev27+.
 
