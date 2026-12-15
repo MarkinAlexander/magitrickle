@@ -1,4 +1,22 @@
 definitions:
+  relay.ConnectionStatus:
+    properties:
+      device:
+        example: warpv6
+        type: string
+      family:
+        enum:
+        - ipv4
+        - ipv6
+        example: ipv6
+        type: string
+      original:
+        example: 192.0.2.1:443
+        type: string
+      target:
+        example: '[2606:4700:4700::1111]:443'
+        type: string
+    type: object
   relay.GroupStatus:
     properties:
       active:
@@ -9,6 +27,10 @@ definitions:
         example: 0
         format: int64
         type: integer
+      connections:
+        items:
+          $ref: '#/definitions/relay.ConnectionStatus'
+        type: array
       groupId:
         example: 0a1b2c3d
         type: string
@@ -664,7 +686,7 @@ paths:
       - rules
   /api/v1/relay/status:
     get:
-      description: 'Listener''ы, порты и счётчики по группам с включённым IP Override. При выключенном IP Override - Running=false и пустой список групп.'
+      description: 'Listener''ы, порты, счётчики и активные соединения по группам. Для соединения указаны оригинальный адрес, цель, интерфейс и семейство IP. При выключенном IP Override Running=false и пустой список групп.'
       produces:
       - application/json
       responses:

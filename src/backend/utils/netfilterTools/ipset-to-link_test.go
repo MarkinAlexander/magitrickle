@@ -6,11 +6,13 @@ import (
 	"errors"
 	"net/netip"
 	"reflect"
+	"strings"
 	"testing"
 
 	"magitrickle/utils/iptables"
 
 	"github.com/vishvananda/netlink"
+	"github.com/vishvananda/netlink/nl"
 )
 
 type failingRestoreIPTables struct {
@@ -224,15 +226,147 @@ func TestSetOverrideValidation(t *testing.T) {
 
 func TestMarkAllocatorRespectsExactAndMaskedRules(t *testing.T) {
 	mask := uint32(0xf0000000)
-	rules := []netlink.Rule{{Mark: 0x10000000, Mask: &mask}, {Mark: 1234}}
+	rules := []netlink.Rule{{Family: nl.FAMILY_V4, Priority: 0, Mark: 0x10000000, Mask: &mask}}
 	if !markMatchesExistingRule(0x1fffffff, rules) {
 		t.Fatal("mark matched by existing high-nibble mask was considered free")
 	}
 	if markMatchesExistingRule(0x20000000, rules) {
 		t.Fatal("unmatched mark was considered occupied")
 	}
-	if !markMatchesExistingRule(1234, rules) {
+	exactMask := ^uint32(0)
+	if !markMatchesExistingRule(1234, []netlink.Rule{{Family: nl.FAMILY_V4, Priority: 0, Mark: 1234, Mask: &exactMask}}) {
 		t.Fatal("exact existing mark was considered free")
+	}
+	if !markMatchesExistingRule(1234, []netlink.Rule{{Family: nl.FAMILY_V4, Priority: 0, Mark: 1234}}) {
+		t.Fatal("nonzero fwmark without an explicit mask was considered free")
+	}
+}
+
+func TestMarkAllocatorIgnoresRulesWithoutFwmark(t *testing.T) {
+	rules := []netlink.Rule{{Family: nl.FAMILY_V4, Priority: 0, Table: 255}}
+	if markMatchesExistingRule(0, rules) {
+		t.Fatal("ordinary rule without fwmark reserved mark zero")
+	}
+}
+
+func TestMarkAllocatorHonorsInvertedRules(t *testing.T) {
+	mask := ^uint32(0)
+	rules := []netlink.Rule{{Family: nl.FAMILY_V4, Priority: 0, Mark: 0x1000, Mask: &mask, Invert: true}}
+	if markMatchesExistingRule(0x1000, rules) {
+		t.Fatal("mark excluded by an inverted fwmark rule was considered occupied")
+	}
+	if !markMatchesExistingRule(0x1001, rules) {
+		t.Fatal("mark matched by an inverted fwmark rule was considered free")
+	}
+	masked := uint32(0xf0000000)
+	maskedRules := []netlink.Rule{{Family: nl.FAMILY_V4, Priority: 0, Mark: 0x10000000, Mask: &masked, Invert: true}}
+	mark, err := findFreeMark(0x0fffffff, maskedRules, markRulePriorities(maskedRules), nil)
+	if err != nil || mark != 0x10000000 {
+		t.Fatalf("masked inverted rule should skip to its allowed mark: got %#x, err=%v", mark, err)
+	}
+	if _, err := findFreeMark(0x20000000, maskedRules, markRulePriorities(maskedRules), nil); err == nil {
+		t.Fatal("allocator crossed an inverted rule whose matching set is below the search start")
+	}
+}
+
+func TestMarkAllocatorIgnoresLowerPriorityRules(t *testing.T) {
+	rules := []netlink.Rule{
+		{Family: nl.FAMILY_V4, Priority: 0, Table: 255},
+		{Family: nl.FAMILY_V4, Priority: 32766, Table: 254},
+		{Family: nl.FAMILY_V4, Priority: 32767, Mark: 1234},
+	}
+	if markMatchesExistingRule(1234, rules) {
+		t.Fatal("rule after the allocator's default priority blocked a free mark")
+	}
+}
+
+func TestMarkRulePrioritiesUseKernelDefaultInsertionOrder(t *testing.T) {
+	if got := netlink.NewRule().Priority; got != -1 {
+		t.Fatalf("NewRule priority = %d, want unset (-1)", got)
+	}
+	single := []netlink.Rule{{Family: nl.FAMILY_V4, Priority: 0, Table: 255}}
+	if got := markRulePriorities(single)[nl.FAMILY_V4]; got != 0 {
+		t.Fatalf("single-rule family default priority = %d, want 0", got)
+	}
+	standard := []netlink.Rule{
+		{Family: nl.FAMILY_V4, Priority: 0, Table: 255},
+		{Family: nl.FAMILY_V4, Priority: 32766, Table: 254},
+		{Family: nl.FAMILY_V4, Priority: 32767, Table: 253},
+	}
+	if got := markRulePriorities(standard)[nl.FAMILY_V4]; got != 32765 {
+		t.Fatalf("three-rule family default priority = %d, want 32765", got)
+	}
+}
+
+func TestMarkRulePrioritiesKeepFamiliesAndDuplicatePreferencesSeparate(t *testing.T) {
+	rules := []netlink.Rule{
+		{Family: nl.FAMILY_V4, Priority: 0, Table: 255},
+		{Family: nl.FAMILY_V6, Priority: 0, Table: 255},
+		{Family: nl.FAMILY_V4, Priority: 100, Mark: 1000},
+		{Family: nl.FAMILY_V6, Priority: 200, Mark: 2000},
+		{Family: nl.FAMILY_V6, Priority: 200, Mark: 2001},
+	}
+	priorities := markRulePriorities(rules)
+	if got := priorities[nl.FAMILY_V4]; got != 99 {
+		t.Fatalf("IPv4 default priority = %d, want 99", got)
+	}
+	if got := priorities[nl.FAMILY_V6]; got != 199 {
+		t.Fatalf("IPv6 default priority = %d, want 199", got)
+	}
+}
+
+func TestConfiguredMarkRulePrioritiesRespectEnabledFamilies(t *testing.T) {
+	rules := []netlink.Rule{
+		{Family: nl.FAMILY_V4, Priority: 0, Table: 255},
+		{Family: nl.FAMILY_V4, Priority: 32766, Table: 254},
+		{Family: nl.FAMILY_V6, Priority: 0, Table: 255},
+		{Family: nl.FAMILY_V6, Priority: 32766, Table: 254},
+	}
+	link := &IPSetToLink{nh: &Helper{IPTables4: &iptables.IPTables{}}}
+	priorities := link.configuredMarkRulePriorities(rules)
+	if got := priorities[nl.FAMILY_V4]; got != 32765 {
+		t.Fatalf("enabled IPv4 priority = %d, want 32765", got)
+	}
+	if _, ok := priorities[nl.FAMILY_V6]; ok {
+		t.Fatal("disabled IPv6 family retained a mark-rule priority")
+	}
+}
+
+func TestMarkAllocatorWithNoEnabledFamiliesDoesNotReserveMarks(t *testing.T) {
+	rules := []netlink.Rule{{Family: nl.FAMILY_V4, Priority: 0, Mark: 1234}}
+	link := &IPSetToLink{nh: &Helper{}}
+	mark, err := findFreeMark(1234, rules, link.configuredMarkRulePriorities(rules), nil)
+	if err != nil || mark != 1234 {
+		t.Fatalf("no enabled families should not reserve a mark: got %d, err=%v", mark, err)
+	}
+}
+
+func TestFindFreeMarkBoundsWideMaskedRuleSearch(t *testing.T) {
+	mask := uint32(0xf0000000)
+	rules := []netlink.Rule{
+		{Family: nl.FAMILY_V4, Priority: 0, Table: 255},
+		{Family: nl.FAMILY_V4, Priority: 0, Mark: 0x10000000, Mask: &mask},
+		{Family: nl.FAMILY_V4, Priority: 32766, Table: 254},
+	}
+	if _, err := findFreeMark(0x10000000, rules, markRulePriorities(rules), nil); err == nil || !strings.Contains(err.Error(), "candidate checks") {
+		t.Fatalf("wide masked rule must stop at the bounded search budget, got err=%v", err)
+	}
+}
+
+func TestFindFreeMarkNeverUsesZero(t *testing.T) {
+	mark, err := findFreeMark(0, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("find free mark: %v", err)
+	}
+	if mark == 0 {
+		t.Fatal("zero mark is not encoded as an fwmark selector by netlink")
+	}
+}
+
+func TestFindFreeMarkSkipsSharedMark(t *testing.T) {
+	mark, err := findFreeMark(1234, nil, nil, map[uint32]struct{}{1234: {}})
+	if err != nil || mark != 1235 {
+		t.Fatalf("relay mark must differ from the group's shared mark: got %d, err=%v", mark, err)
 	}
 }
 

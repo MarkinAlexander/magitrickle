@@ -2,6 +2,7 @@ package relay
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net"
@@ -205,6 +206,14 @@ func TestServerProxy(t *testing.T) {
 	if st.OK != 1 || st.Active != 1 {
 		t.Fatalf("stats: %+v", st)
 	}
+	if len(st.Groups) != 1 || len(st.Groups[0].Connections) != 1 {
+		t.Fatalf("active IPv4 connection missing from snapshot: %+v", st.Groups)
+	}
+	active := st.Groups[0].Connections[0]
+	if active.Family != "ipv4" || active.Device != "wg0" || active.Original != "149.154.167.50:"+strconv.Itoa(echoPort) ||
+		active.Target != netip.AddrPortFrom(echoAddr.Unmap(), uint16(echoPort)).String() {
+		t.Fatalf("wrong active IPv4 connection details: %+v", active)
+	}
 	_ = conn.Close()
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
@@ -220,6 +229,65 @@ func TestServerProxy(t *testing.T) {
 	sessions := len(srv.sessions)
 	srv.mu.Unlock()
 	t.Fatalf("session resources not released: active=%d sessions=%d slots=%d", srv.Snapshot().Active, sessions, len(srv.slots))
+}
+
+func TestSnapshotIncludesActiveIPv6RelayTarget(t *testing.T) {
+	port := freePort(t)
+	target := netip.MustParseAddr("2001:4860:4860::8888")
+	srv := NewServer(stubResolver{targets: map[string]netip.Addr{
+		"192.0.2.1": target,
+	}}, func(string) (uint32, string, bool) { return 0x7532, "warpv6", true }, nil)
+	srv.lookupDst = func(net.Conn) (netip.AddrPort, error) {
+		return netip.MustParseAddrPort("192.0.2.1:443"), nil
+	}
+	upstream, upstreamPeer := net.Pipe()
+	defer upstreamPeer.Close()
+	srv.dialFn = func(context.Context, uint32, string, netip.AddrPort) (net.Conn, error) {
+		return upstream, nil
+	}
+	if err := srv.EnsureGroup("group-1", port); err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Stop()
+
+	client, err := net.Dial("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	deadline := time.Now().Add(2 * time.Second)
+	for srv.Snapshot().Active == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if srv.Snapshot().Active != 1 {
+		t.Fatal("relay connection did not become active")
+	}
+
+	body, err := json.Marshal(srv.Snapshot())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got struct {
+		Groups []struct {
+			GroupID     string `json:"groupId"`
+			Connections []struct {
+				Original string `json:"original"`
+				Target   string `json:"target"`
+				Device   string `json:"device"`
+				Family   string `json:"family"`
+			} `json:"connections"`
+		} `json:"groups"`
+	}
+	if err := json.Unmarshal(body, &got); err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Groups) != 1 || got.Groups[0].GroupID != "group-1" || len(got.Groups[0].Connections) != 1 {
+		t.Fatalf("active connection missing from status: %s", body)
+	}
+	conn := got.Groups[0].Connections[0]
+	if conn.Original != "192.0.2.1:443" || conn.Target != "[2001:4860:4860::8888]:443" || conn.Device != "warpv6" || conn.Family != "ipv6" {
+		t.Fatalf("wrong active IPv6 connection details: %+v", conn)
+	}
 }
 
 func TestServerRejects(t *testing.T) {

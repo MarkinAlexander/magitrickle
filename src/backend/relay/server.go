@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"sort"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -70,17 +71,25 @@ type connSession struct {
 	mu       sync.Mutex
 	client   net.Conn
 	upstream net.Conn
+	details  ConnectionStatus
 	closed   bool
 }
 
-func (ss *connSession) setUpstream(conn net.Conn) bool {
+func (ss *connSession) setUpstream(conn net.Conn, details ConnectionStatus) bool {
 	ss.mu.Lock()
 	defer ss.mu.Unlock()
 	if ss.closed || ss.ctx.Err() != nil {
 		return false
 	}
 	ss.upstream = conn
+	ss.details = details
 	return true
+}
+
+func (ss *connSession) activeDetails() (ConnectionStatus, bool) {
+	ss.mu.Lock()
+	defer ss.mu.Unlock()
+	return ss.details, ss.upstream != nil && !ss.closed
 }
 
 func (ss *connSession) close() {
@@ -348,14 +357,23 @@ func (s *Server) Stop() {
 	}
 }
 
-// Status - снимок состояния relay для API: группы, порты, счётчики.
+// Status - снимок состояния relay для API: группы, порты, счётчики и
+// текущие активные соединения с оригинальной и разрешённой целью.
 type GroupStatus struct {
-	GroupID    string `json:"groupId"`
-	Port       int    `json:"port"`
-	Active     int64  `json:"active"`
-	OK         int64  `json:"ok"`
-	Failed     int64  `json:"failed"`
-	ApplyError string `json:"applyError,omitempty"`
+	GroupID     string             `json:"groupId"`
+	Port        int                `json:"port"`
+	Active      int64              `json:"active"`
+	OK          int64              `json:"ok"`
+	Failed      int64              `json:"failed"`
+	ApplyError  string             `json:"applyError,omitempty"`
+	Connections []ConnectionStatus `json:"connections,omitempty"`
+}
+
+type ConnectionStatus struct {
+	Original string `json:"original"`
+	Target   string `json:"target"`
+	Device   string `json:"device"`
+	Family   string `json:"family"`
 }
 
 type ServerStatus struct {
@@ -369,13 +387,32 @@ type ServerStatus struct {
 func (s *Server) Snapshot() ServerStatus {
 	s.mu.Lock()
 	st := ServerStatus{Running: !s.stopped && len(s.groups) > 0}
+	indexes := make(map[string]int, len(s.groups))
 	for _, g := range s.groups {
+		indexes[g.id] = len(st.Groups)
 		st.Groups = append(st.Groups, GroupStatus{
 			GroupID: g.id,
 			Port:    g.port,
 			Active:  g.stats.Active.Load(),
 			OK:      g.stats.OK.Load(),
 			Failed:  g.stats.Failed.Load(),
+		})
+	}
+	for ss := range s.sessions {
+		details, active := ss.activeDetails()
+		if !active {
+			continue
+		}
+		if index, ok := indexes[ss.groupID]; ok {
+			st.Groups[index].Connections = append(st.Groups[index].Connections, details)
+		}
+	}
+	for i := range st.Groups {
+		sort.Slice(st.Groups[i].Connections, func(a, b int) bool {
+			if st.Groups[i].Connections[a].Target != st.Groups[i].Connections[b].Target {
+				return st.Groups[i].Connections[a].Target < st.Groups[i].Connections[b].Target
+			}
+			return st.Groups[i].Connections[a].Original < st.Groups[i].Connections[b].Original
 		})
 	}
 	st.Active = s.Stats.Active.Load()
@@ -516,7 +553,13 @@ func (s *Server) handleConn(g *groupListener, conn net.Conn) {
 		s.logf("relay: подключение к %s (марка %d, %s) не удалось: %v", target.Address, mark, device, err)
 		return
 	}
-	if !session.setUpstream(upstream) {
+	family := "ipv4"
+	if target.Address.Addr().Is6() {
+		family = "ipv6"
+	}
+	if !session.setUpstream(upstream, ConnectionStatus{
+		Original: original.String(), Target: target.Address.String(), Device: device, Family: family,
+	}) {
 		_ = upstream.Close()
 		return
 	}

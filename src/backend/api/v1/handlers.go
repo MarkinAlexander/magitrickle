@@ -343,7 +343,7 @@ func (h *Handler) DeleteGroup(w http.ResponseWriter, r *http.Request) {
 // RelayStatus
 //
 //	@Summary		Состояние Native Relay (IP Override)
-//	@Description	Listener'ы, порты и счётчики по группам. При выключенном IP Override - Running=false и пустой список групп.
+//	@Description	Listener'ы, порты, счётчики и активные соединения по группам. Для соединения указаны оригинальный адрес, цель, интерфейс и семейство IP. При выключенном IP Override Running=false и пустой список групп.
 //	@Tags			system
 //	@Produce		json
 //	@Success		200	{object}	relay.ServerStatus

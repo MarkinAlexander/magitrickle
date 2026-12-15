@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"sort"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -790,26 +791,109 @@ func (r *IPSetToLink) getUnusedMarkAndTable() (idx uint32, err error) {
 		tableMap[route.Table] = struct{}{}
 	}
 
-	for idx = r.startIdx; idx < 0x7ffffffe; idx++ {
-		_, tableExists := tableMap[int(idx)]
-		if !tableExists && !markMatchesExistingRule(idx, rules) {
-			return idx, nil
+	reserved := make(map[uint32]struct{}, len(tableMap))
+	for table := range tableMap {
+		if table >= 0 && uint64(table) < uint64(maxMarkExclusive) {
+			reserved[uint32(table)] = struct{}{}
 		}
 	}
-	return 0, errors.New("no free mark and routing table")
+	idx, err = findFreeMark(r.startIdx, rules, r.configuredMarkRulePriorities(rules), reserved)
+	if err != nil {
+		return 0, fmt.Errorf("no free mark and routing table: %w", err)
+	}
+	return idx, nil
+}
+
+// markRulePriorities mirrors the kernel's default preference for rules without FRA_PRIORITY.
+func markRulePriorities(rules []netlink.Rule) map[int]int {
+	byFamily := make(map[int][]netlink.Rule)
+	for _, rule := range rules {
+		byFamily[rule.Family] = append(byFamily[rule.Family], rule)
+	}
+	priorities := make(map[int]int, len(byFamily))
+	for family, familyRules := range byFamily {
+		sort.SliceStable(familyRules, func(i, j int) bool {
+			return familyRules[i].Priority < familyRules[j].Priority
+		})
+		priority := 0
+		if len(familyRules) > 1 && familyRules[1].Priority > 0 {
+			priority = familyRules[1].Priority - 1
+		}
+		priorities[family] = priority
+	}
+	return priorities
+}
+
+const (
+	maxMarkExclusive        uint32 = 0x7ffffffe
+	maxMarkSearchCandidates        = 4096
+)
+
+func (r *IPSetToLink) configuredMarkRulePriorities(rules []netlink.Rule) map[int]int {
+	priorities := markRulePriorities(rules)
+	if r.nh == nil || r.nh.IPTables4 == nil {
+		delete(priorities, nl.FAMILY_V4)
+	}
+	if r.nh == nil || r.nh.IPTables6 == nil {
+		delete(priorities, nl.FAMILY_V6)
+	}
+	return priorities
+}
+
+func findFreeMark(start uint32, rules []netlink.Rule, priorities map[int]int, reserved map[uint32]struct{}) (uint32, error) {
+	if start == 0 {
+		start = 1
+	}
+	if start >= maxMarkExclusive {
+		return 0, fmt.Errorf("start mark %#x is outside the allocator range", start)
+	}
+	candidate := start
+	checks := 0
+	for ; candidate < maxMarkExclusive && checks < maxMarkSearchCandidates; checks++ {
+		if _, tableOrGroupMark := reserved[candidate]; !tableOrGroupMark && !markConflictsWithRules(candidate, rules, priorities) {
+			return candidate, nil
+		}
+		candidate++
+	}
+	if candidate >= maxMarkExclusive {
+		return 0, errors.New("no free mark in the supported allocator range")
+	}
+	return 0, fmt.Errorf("mark search limit exceeded after %d candidate checks starting at %#x", checks, start)
 }
 
 func markMatchesExistingRule(mark uint32, rules []netlink.Rule) bool {
+	return markConflictsWithRules(mark, rules, markRulePriorities(rules))
+}
+
+func markConflictsWithRules(mark uint32, rules []netlink.Rule, priorities map[int]int) bool {
 	for _, rule := range rules {
-		mask := ^uint32(0)
-		if rule.Mask != nil {
-			mask = *rule.Mask
+		priority, familyEnabled := priorities[rule.Family]
+		if !familyEnabled || rule.Priority > priority {
+			continue
 		}
-		if mark&mask == rule.Mark&mask {
+		mask, hasMark := ruleMarkMask(rule)
+		if !hasMark {
+			continue
+		}
+		matches := mark&mask == rule.Mark&mask
+		if rule.Invert {
+			matches = !matches
+		}
+		if matches {
 			return true
 		}
 	}
 	return false
+}
+
+func ruleMarkMask(rule netlink.Rule) (uint32, bool) {
+	if rule.Mask != nil {
+		return *rule.Mask, true
+	}
+	if rule.Mark != 0 {
+		return ^uint32(0), true
+	}
+	return 0, false
 }
 
 // getUnusedRelayMark reuses the configured mark allocator and avoids marks
@@ -819,12 +903,12 @@ func (r *IPSetToLink) getUnusedRelayMark() (uint32, error) {
 	if err != nil {
 		return 0, fmt.Errorf("error while getting rules: %w", err)
 	}
-	for mark := r.startIdx; mark < 0x7ffffffe; mark++ {
-		if mark != r.mark && !markMatchesExistingRule(mark, rules) {
-			return mark, nil
-		}
+	reserved := map[uint32]struct{}{r.mark: {}}
+	mark, err := findFreeMark(r.startIdx, rules, r.configuredMarkRulePriorities(rules), reserved)
+	if err != nil {
+		return 0, fmt.Errorf("no free relay mark: %w", err)
 	}
-	return 0, errors.New("no free relay mark")
+	return mark, nil
 }
 
 func (r *IPSetToLink) enable() error {
