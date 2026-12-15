@@ -28,14 +28,23 @@ type RuleSet struct {
 	// чтобы не трогать хуки неизменивших групп.
 	specFingerprintStr string
 
-	enabled atomic.Bool
-	locker  sync.Mutex
+	enabled        atomic.Bool
+	disablePending atomic.Bool
+	applyFailed    atomic.Bool
+	lastApplyError atomic.Value // string
+	locker         sync.Mutex
 
-	app         *App
-	ipset       *netfilterTools.IPSet
-	srcIPSet    *netfilterTools.IPSet
-	ipsetToLink *netfilterTools.IPSetToLink
+	app              *App
+	ipset            *netfilterTools.IPSet
+	srcIPSet         *netfilterTools.IPSet
+	ipsetToLink      *netfilterTools.IPSetToLink
 	compiledOverride []relay.CompiledRule
+	relayRoute       atomic.Pointer[relayRouteSnapshot]
+}
+
+type relayRouteSnapshot struct {
+	mark   uint32
+	device string
 }
 
 func (g *RuleSet) specFingerprint() string {
@@ -138,12 +147,33 @@ func (g *RuleSet) ConfiguredEnabled() bool {
 	return g.spec.Enable
 }
 
+func (g *RuleSet) NeedsReconcile() bool {
+	return g.ConfiguredEnabled() && g.applyFailed.Load()
+}
+
+func (g *RuleSet) LastApplyError() string {
+	if value := g.lastApplyError.Load(); value != nil {
+		return value.(string)
+	}
+	return ""
+}
+
+func (g *RuleSet) recordApplyError(err error) {
+	if err == nil {
+		g.lastApplyError.Store("")
+		g.applyFailed.Store(false)
+		return
+	}
+	g.lastApplyError.Store(err.Error())
+	g.applyFailed.Store(true)
+}
+
 // OverrideActive - IP Override включён и есть хотя бы одно активное
 // правило (Enabled без правил = функция выключена: ни listener'ов, ни
 // перехвата). Используется enable(), syncRelay и reconcile-верификацией.
 func (g *RuleSet) OverrideActive() bool {
 	m := g.spec.Model
-	if !g.Enabled() || !g.ConfiguredEnabled() || m == nil || m.IpOverride == nil || !m.IpOverride.Enabled {
+	if g.disablePending.Load() || !g.Enabled() || !g.ConfiguredEnabled() || m == nil || m.IpOverride == nil || !m.IpOverride.Enabled {
 		return false
 	}
 	for _, rule := range m.IpOverride.Rules {
@@ -164,12 +194,11 @@ func (g *RuleSet) compiledOverrideRules() []relay.CompiledRule {
 // (relay-марка + интерфейс). ok=false - группа не включена или
 // маршрутизация недоступна: relay не звонит (fail closed, ТЗ §11.3).
 func (g *RuleSet) RelayRoute() (mark uint32, device string, ok bool) {
-	g.locker.Lock()
-	defer g.locker.Unlock()
-	if g.ipsetToLink == nil {
+	route := g.relayRoute.Load()
+	if route == nil {
 		return 0, "", false
 	}
-	return g.ipsetToLink.RelayRoute()
+	return route.mark, route.device, true
 }
 
 func (g *RuleSet) addIPv4Subnet(subnet netfilterTools.IPv4Subnet, ttl netfilterTools.IPSetTimeout) error {
@@ -321,6 +350,9 @@ func (g *RuleSet) enable() error {
 	// один порт. Ошибка валидации - группа не включается с частично
 	// применённой подменой (ТЗ §13).
 	if g.OverrideActive() {
+		if g.app.nfHelper == nil || len(g.app.nfHelper.TrustedInputInterfaces) == 0 {
+			return errors.New("IP Override requires a configured trusted LAN input interface")
+		}
 		rules, err := relay.CompileRules(g.IDValue().String(), g.spec.Model.IpOverride.Rules)
 		if err != nil {
 			return fmt.Errorf("failed to compile IP Override: %w", err)
@@ -338,6 +370,7 @@ func (g *RuleSet) enable() error {
 			return fmt.Errorf("failed to configure IP Override: %w", err)
 		}
 	}
+	g.ipsetToLink = ipsetToLink
 	if err := ipsetToLink.ClearIfDisabled(); err != nil {
 		return fmt.Errorf("failed to clear iptables: %w", err)
 	}
@@ -377,7 +410,9 @@ func (g *RuleSet) enable() error {
 	if err := ipsetToLink.Enable(); err != nil {
 		return fmt.Errorf("failed to link ipset to interface: %w", err)
 	}
-	g.ipsetToLink = ipsetToLink
+	if mark, device, ok := ipsetToLink.RelayRoute(); ok {
+		g.relayRoute.Store(&relayRouteSnapshot{mark: mark, device: device})
+	}
 
 	return nil
 }
@@ -385,11 +420,44 @@ func (g *RuleSet) enable() error {
 func (g *RuleSet) Enable() error {
 	g.locker.Lock()
 	defer g.locker.Unlock()
-	if err := g.enable(); err != nil {
-		_ = g.disable()
-		g.app.removeRelayGroup(g.IDValue().String())
-		return err
+	if g.disablePending.Load() {
+		if err := g.app.removeRelayGroup(g.IDValue().String(), g.ipsetToLink); err != nil {
+			err = fmt.Errorf("failed to finish relay shutdown: %w", err)
+			g.recordApplyError(err)
+			return err
+		}
+		if err := g.disable(); err != nil {
+			g.recordApplyError(err)
+			return err
+		}
+		g.disablePending.Store(false)
 	}
+	if err := g.enable(); err != nil {
+		if g.ipsetToLink != nil {
+			if detachErr := g.ipsetToLink.DisableOverrideRedirect(); detachErr != nil {
+				g.relayRoute.Store(nil)
+				g.disablePending.Store(true)
+				combined := errors.Join(err, fmt.Errorf("failed to remove IP Override interception after enable error: %w", detachErr))
+				g.recordApplyError(combined)
+				return combined
+			}
+		}
+		g.relayRoute.Store(nil)
+		g.disablePending.Store(true)
+		if removeErr := g.app.removeRelayGroup(g.IDValue().String(), g.ipsetToLink); removeErr != nil {
+			combined := errors.Join(err, fmt.Errorf("failed to drain relay after enable error: %w", removeErr))
+			g.recordApplyError(combined)
+			return combined
+		}
+		cleanupErr := g.disable()
+		if cleanupErr == nil {
+			g.disablePending.Store(false)
+		}
+		combined := errors.Join(err, cleanupErr)
+		g.recordApplyError(combined)
+		return combined
+	}
+	g.recordApplyError(nil)
 	return nil
 }
 
@@ -397,51 +465,54 @@ func (g *RuleSet) disable() error {
 	if !g.Enabled() {
 		return nil
 	}
-	defer g.enabled.Store(false)
-
+	// RouteProvider is lock-free so a draining session never blocks on
+	// g.locker while Disable waits for that session to finish.
+	g.relayRoute.Store(nil)
 	if !g.ConfiguredEnabled() {
+		g.enabled.Store(false)
 		return nil
 	}
 
-	var errs []error
-	errs = append(errs, func() error {
-		if g.ipsetToLink == nil {
-			return nil
-		}
+	if g.ipsetToLink != nil {
 		if err := g.ipsetToLink.Disable(); err != nil {
 			return fmt.Errorf("failed to unlink ipset from interface: %w", err)
 		}
 		g.ipsetToLink = nil
-		return nil
-	}())
-	errs = append(errs, func() error {
-		if g.ipset == nil {
-			return nil
-		}
+	}
+	if g.ipset != nil {
 		if err := g.ipset.Disable(); err != nil {
 			return fmt.Errorf("failed to destroy ipset: %w", err)
 		}
 		g.ipset = nil
-		return nil
-	}())
-	errs = append(errs, func() error {
-		if g.srcIPSet == nil {
-			return nil
-		}
+	}
+	if g.srcIPSet != nil {
 		if err := g.srcIPSet.Disable(); err != nil {
 			return fmt.Errorf("failed to destroy source ipset: %w", err)
 		}
 		g.srcIPSet = nil
-		return nil
-	}())
-	return errors.Join(errs...)
+	}
+	g.enabled.Store(false)
+	return nil
 }
 
 func (g *RuleSet) Disable() error {
 	g.locker.Lock()
 	defer g.locker.Unlock()
-	g.app.removeRelayGroup(g.IDValue().String())
-	return g.disable()
+	if g.ipsetToLink != nil {
+		if err := g.ipsetToLink.DisableOverrideRedirect(); err != nil {
+			return fmt.Errorf("failed to remove IP Override interception: %w", err)
+		}
+	}
+	g.relayRoute.Store(nil)
+	g.disablePending.Store(true)
+	if err := g.app.removeRelayGroup(g.IDValue().String(), g.ipsetToLink); err != nil {
+		return fmt.Errorf("failed to drain relay group: %w", err)
+	}
+	err := g.disable()
+	if err == nil {
+		g.disablePending.Store(false)
+	}
+	return err
 }
 
 func (g *RuleSet) sync() error {
@@ -664,7 +735,9 @@ func (g *RuleSet) Sync() error {
 		return nil
 	}
 
-	return g.sync()
+	err := g.sync()
+	g.recordApplyError(err)
+	return err
 }
 
 func (g *RuleSet) LinkUpHook(event netlink.LinkUpdate) error {

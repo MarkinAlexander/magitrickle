@@ -21,6 +21,8 @@ const subscriptionAutoUpdateTick = time.Minute
 func (a *App) SyncSubscriptionRuleSets() error {
 	a.subscriptionSyncMu.Lock()
 	defer a.subscriptionSyncMu.Unlock()
+	a.nfMu.Lock()
+	defer a.nfMu.Unlock()
 
 	a.stateMu.Lock()
 	defer a.stateMu.Unlock()
@@ -220,6 +222,8 @@ func (a *App) SyncSubscriptionByID(id intID.ID, now time.Time, urlOverride strin
 
 	refreshed, rulesChanged := subscriptions.PlanRefresh(existingRules, list)
 	nowSeconds := uint32(now.Unix())
+	a.nfMu.Lock()
+	defer a.nfMu.Unlock()
 
 	a.stateMu.Lock()
 	defer a.stateMu.Unlock()
@@ -313,6 +317,8 @@ func (a *App) SyncDueSubscriptions(now time.Time) (bool, error) {
 	}
 
 	nowSeconds := uint32(now.Unix())
+	a.nfMu.Lock()
+	defer a.nfMu.Unlock()
 
 	type rollbackEntry struct {
 		sub        *models.Subscription

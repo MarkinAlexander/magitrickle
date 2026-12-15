@@ -5,10 +5,11 @@ import (
 )
 
 type Helper struct {
-	ChainPrefix string
-	IpsetPrefix string
-	IPTables4   *iptables.IPTables
-	IPTables6   *iptables.IPTables
+	ChainPrefix            string
+	IpsetPrefix            string
+	IPTables4              *iptables.IPTables
+	IPTables6              *iptables.IPTables
+	TrustedInputInterfaces []string
 
 	StartIdx uint32
 }

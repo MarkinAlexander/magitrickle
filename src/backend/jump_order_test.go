@@ -58,6 +58,21 @@ func newJumpOrderApp(t *testing.T) (*App, *iptables.FakeIPTables, []string) {
 // желаний (как это делает Enable группы)
 func seedJumps(t *testing.T, a *App, parent string, chains []string) {
 	t.Helper()
+	if parent == "OUTPUT" {
+		parent = a.nfHelper.ChainPrefix + "OUTPUT"
+		if err := a.nfHelper.IPTables4.RegisterChainPatch("mangle", parent); err != nil {
+			t.Fatalf("seed shared OUTPUT chain: %v", err)
+		}
+		live, err := a.nfHelper.IPTables4.GetCurrentRules()
+		if err != nil {
+			t.Fatalf("seed OUTPUT snapshot: %v", err)
+		}
+		if !tableHasJump(live["mangle"], "OUTPUT", parent) {
+			if err := a.nfHelper.IPTables4.Insert("mangle", "OUTPUT", 1, "-j", parent); err != nil {
+				t.Fatalf("seed OUTPUT root jump: %v", err)
+			}
+		}
+	}
 	for _, ch := range chains {
 		if err := a.nfHelper.IPTables4.Append("mangle", parent, "-j", ch); err != nil {
 			t.Fatalf("seed append %s: %v", ch, err)
@@ -72,6 +87,9 @@ func seedJumps(t *testing.T, a *App, parent string, chains []string) {
 func jumpsOf(t *testing.T, a *App, parent string) []string {
 	t.Helper()
 	ipt := a.nfHelper.IPTables4
+	if parent == "OUTPUT" {
+		parent = a.nfHelper.ChainPrefix + "OUTPUT"
+	}
 	live, err := ipt.GetCurrentRules()
 	if err != nil {
 		t.Fatalf("GetCurrentRules: %v", err)
@@ -157,7 +175,7 @@ func TestJumpOrderMatches(t *testing.T) {
 	if jumpOrderMatches(live, []string{"MT_a"}, ours) {
 		t.Fatalf("missing jump must be drift")
 	}
-	if !jumpOrderMatches(live, nil, ours) {
-		t.Fatalf("empty expectation never drifts")
+	if jumpOrderMatches(live, nil, ours) {
+		t.Fatalf("stale owned jumps must drift when expectation is empty")
 	}
 }

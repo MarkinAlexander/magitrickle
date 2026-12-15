@@ -223,15 +223,10 @@ func (h *Handler) CreateGroup(w http.ResponseWriter, r *http.Request) {
 		utils.WriteError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if err := h.app.NFApply(func() error {
-		return h.app.AddGroup(group)
-	}); err != nil {
+	if err := h.app.AddGroup(group); err != nil {
 		utils.WriteError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	// listener/IP Override - после добавления группы (созданная группа
-	// могла быть relay-группой)
-	h.app.SyncRelay()
 	utils.WriteJson(w, http.StatusOK, RespFromGroup(group, true))
 	if r.URL.Query().Get("save") == "true" {
 		if err := h.app.SaveConfig(); err != nil {
@@ -765,6 +760,7 @@ func (h *Handler) PutDnsZones(w http.ResponseWriter, r *http.Request) {
 	}
 	h.GetDnsZones(w, r)
 }
+
 //	@Router			/api/v1/dns/hosts [get]
 func (h *Handler) GetDnsHosts(w http.ResponseWriter, r *http.Request) {
 	pairs, ok := h.app.DnsHostsSnapshot()

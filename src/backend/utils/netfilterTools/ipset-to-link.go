@@ -19,6 +19,9 @@ import (
 
 const Blackhole = "blackhole"
 
+// The policy-mark allocator stays below this bit; NAT sets it only on MT relay flows.
+const relayConntrackProofFlag uint32 = 1 << 31
+
 type IPSetToLink struct {
 	enabled atomic.Bool
 	locker  sync.Mutex
@@ -40,11 +43,12 @@ type IPSetToLink struct {
 	// IP Override (ТЗ §9-§11): исходные CIDR активных правил подмены и
 	// порт listener'а группы. Пустые CIDR / relayPort==0 - функция
 	// выключена: правил перехвата, relay-марки и fwmark-правила нет.
-	overrideCIDRs []string
-	relayPort     int
-	relayMark     uint32
-	ovrRule4      *netlink.Rule
-	ovrRule6      *netlink.Rule
+	overrideCIDRs    []string
+	relayPort        int
+	redirectDetached bool
+	relayMark        uint32
+	ovrRule4         *netlink.Rule
+	ovrRule6         *netlink.Rule
 }
 
 // SetOverride настраивает IP Override группы: исходные CIDR активных
@@ -57,6 +61,7 @@ func (r *IPSetToLink) SetOverride(prefixes []netip.Prefix, port int) error {
 		r.locker.Lock()
 		defer r.locker.Unlock()
 		r.overrideCIDRs, r.relayPort = nil, 0
+		r.redirectDetached = true
 		return nil
 	}
 	if port <= 0 {
@@ -79,6 +84,54 @@ func (r *IPSetToLink) SetOverride(prefixes []netip.Prefix, port int) error {
 	defer r.locker.Unlock()
 	r.overrideCIDRs = cidrs
 	r.relayPort = port
+	r.redirectDetached = false
+	return nil
+}
+
+// DisableOverrideRedirect removes only the TCP interception jump. The
+// caller keeps the listener and policy route alive if this commit fails.
+func (r *IPSetToLink) DisableOverrideRedirect() error {
+	r.locker.Lock()
+	defer r.locker.Unlock()
+	return r.disableOverrideRedirect(r.nh.IPTables4)
+}
+
+func (r *IPSetToLink) disableOverrideRedirect(ipt *iptables.IPTables) error {
+	if !r.overrideActive() || r.redirectDetached || ipt == nil {
+		return nil
+	}
+	live, err := ipt.GetCurrentRules()
+	if err != nil {
+		return fmt.Errorf("failed to inspect override jump: %w", err)
+	}
+	chain := r.chainName + "_ovr"
+	jumpPresent := false
+	for _, rule := range live["nat"]["PREROUTING"] {
+		if len(rule) == 2 && string(rule[0]) == "-j" && string(rule[1]) == chain {
+			jumpPresent = true
+			break
+		}
+	}
+	if !jumpPresent {
+		if err := ipt.RegisterChainDelete("nat", chain); err != nil {
+			return fmt.Errorf("failed to delete detached override chain: %w", err)
+		}
+		if err := ipt.Commit(); err != nil {
+			return fmt.Errorf("failed to commit detached override cleanup: %w", err)
+		}
+		r.redirectDetached = true
+		return nil
+	}
+	if err := ipt.Delete("nat", "PREROUTING", "-j", chain); err != nil {
+		return fmt.Errorf("failed to unlink override jump: %w", err)
+	}
+	if err := ipt.RegisterChainDelete("nat", chain); err != nil {
+		return fmt.Errorf("failed to delete override chain: %w", err)
+	}
+	if err := ipt.Commit(); err != nil {
+		return fmt.Errorf("failed to commit override shutdown: %w", err)
+	}
+	r.redirectDetached = true
 	return nil
 }
 
@@ -100,24 +153,53 @@ func (r *IPSetToLink) RelayRoute() (mark uint32, iface string, ok bool) {
 	return r.relayMark, r.ifaceName, true
 }
 
+func (r *IPSetToLink) mangleOutputChain() string {
+	return r.nh.ChainPrefix + "OUTPUT"
+}
+
+func (r *IPSetToLink) ensureMangleOutputChain(ipt *iptables.IPTables) error {
+	chain := r.mangleOutputChain()
+	if err := ipt.RegisterChainPatch("mangle", chain); err != nil {
+		return fmt.Errorf("failed to register shared OUTPUT chain: %w", err)
+	}
+	live, err := ipt.GetCurrentRules()
+	if err != nil {
+		return fmt.Errorf("failed to inspect mangle OUTPUT: %w", err)
+	}
+	for _, rule := range live["mangle"]["OUTPUT"] {
+		if len(rule) == 2 && string(rule[0]) == "-j" && string(rule[1]) == chain {
+			return nil
+		}
+	}
+	if err := ipt.Insert("mangle", "OUTPUT", 1, "-j", chain); err != nil {
+		return fmt.Errorf("failed to link shared OUTPUT chain: %w", err)
+	}
+	return nil
+}
+
 func (r *IPSetToLink) insertIPTablesRules(ipt *iptables.IPTables) error {
 	if ipt == nil {
 		return nil
 	}
 	if r.overrideActive() {
 		port := strconv.Itoa(r.relayPort)
+		proofMark := strconv.FormatUint(uint64(relayConntrackProofFlag), 10)
+		proofMask := proofMark + "/" + proofMark
 		guardChain := r.chainName + "_relay"
 		if err := ipt.RegisterChainOverride("filter", guardChain); err != nil {
 			return fmt.Errorf("failed to create relay input guard: %w", err)
 		}
 		if ipt.Proto() == iptables.ProtocolIPv4 {
-			for _, cidr := range r.overrideCIDRs {
-				if err := ipt.Append("filter", guardChain,
-					"-p", "tcp", "--dport", port,
-					"-m", "mark", "--mark", strconv.Itoa(int(r.mark)),
-					"-m", "conntrack", "--ctorigdst", cidr,
-					"-j", "ACCEPT"); err != nil {
-					return fmt.Errorf("failed to allow redirected relay input: %w", err)
+			for _, iface := range r.nh.TrustedInputInterfaces {
+				for _, cidr := range r.overrideCIDRs {
+					if err := ipt.Append("filter", guardChain,
+						"-i", iface, "-p", "tcp", "--dport", port,
+						"-m", "mark", "--mark", strconv.Itoa(int(r.mark)),
+						"-m", "connmark", "--mark", proofMask,
+						"-m", "conntrack", "--ctorigdst", cidr,
+						"-j", "ACCEPT"); err != nil {
+						return fmt.Errorf("failed to allow redirected relay input: %w", err)
+					}
 				}
 			}
 		}
@@ -184,6 +266,11 @@ func (r *IPSetToLink) insertIPTablesRules(ipt *iptables.IPTables) error {
 	}
 
 	markStr := strconv.Itoa(int(r.mark))
+	saveMarkRule := []string{"-m", "set", "--match-set", ipsetName, "dst", "-j", "CONNMARK", "--save-mark"}
+	if r.overrideActive() {
+		preserveMask := strconv.FormatUint(uint64(^relayConntrackProofFlag), 10)
+		saveMarkRule = append(saveMarkRule, "--nfmask", preserveMask, "--ctmask", preserveMask)
+	}
 	// Терминальный ACCEPT после save-mark (кейс 08.12): MARK нетерминален, и
 	// при пересечении адресов групп (Cloudflare и др.) марку перезаписывала
 	// ПОСЛЕДНЯЯ совпавшая цепочка - порядок списка работал наоборот, а после
@@ -199,7 +286,7 @@ func (r *IPSetToLink) insertIPTablesRules(ipt *iptables.IPTables) error {
 	for _, iptablesArgs := range [][]string{
 		{"-m", "conntrack", "--ctdir", "REPLY", "-j", "RETURN"},
 		{"-m", "set", "--match-set", ipsetName, "dst", "-j", "MARK", "--set-mark", markStr},
-		{"-m", "set", "--match-set", ipsetName, "dst", "-j", "CONNMARK", "--save-mark"}, // Without this rule, routing on Keenetic routers did not work; DO NOT REMOVE!
+		saveMarkRule, // Without this rule, routing on Keenetic routers did not work; DO NOT REMOVE!
 		{"-m", "set", "--match-set", ipsetName, "dst", "-j", "ACCEPT"},
 	} {
 		err = ipt.Append("mangle", r.chainName, iptablesArgs...)
@@ -214,28 +301,28 @@ func (r *IPSetToLink) insertIPTablesRules(ipt *iptables.IPTables) error {
 	}
 
 	/*
-		Mangle Output - трафик САМОГО роутера (dns-proxy, зонды контроллера).
-		Джамп в ту же цепочку (правила в ней не зависят от пути), иначе
-		каждый Commit вытесняет внешние OUTPUT-джампы - DNS-каскад на
-		роутерном трафике приходилось разводить руками (64-док §5).
-		С source-гвардией группы трафик роутера маркируется только когда
-		его адрес в src-наборе (43-док §2.5).
+		Mangle Output: a single owned chain contains the group classifier jumps
+		and the relay-mark RETURN rules. RETURN skips only MagiTrickle's own
+		classification; later mangle OUTPUT consumers still see the packet.
 		localOnly: прыжка нет вовсе - роутер вне группы («вся локалка»
 		контроллера не ловит его пробы; инцидент затора 21.11), флип флага
 		на пересборке группы добавляет/снимает прыжок через disable/enable.
 	*/
 
-	if r.overrideActive() && r.relayMark != 0 {
-		if err := ipt.Insert("mangle", "OUTPUT", 1,
-			"-m", "mark", "--mark", strconv.Itoa(int(r.relayMark)), "-j", "ACCEPT"); err != nil {
-			return fmt.Errorf("failed to exclude relay socket from OUTPUT classification: %w", err)
+	if !r.localOnly || (r.overrideActive() && r.relayMark != 0) {
+		if err := r.ensureMangleOutputChain(ipt); err != nil {
+			return err
 		}
-	}
-
-	if !r.localOnly {
-		err = ipt.Append("mangle", "OUTPUT", "-j", r.chainName)
-		if err != nil {
-			return fmt.Errorf("failed to append rule to OUTPUT: %w", err)
+		if r.overrideActive() && r.relayMark != 0 {
+			if err := ipt.Insert("mangle", r.mangleOutputChain(), 1,
+				"-m", "mark", "--mark", strconv.Itoa(int(r.relayMark)), "-j", "RETURN"); err != nil {
+				return fmt.Errorf("failed to add relay OUTPUT bypass: %w", err)
+			}
+		}
+		if !r.localOnly {
+			if err := ipt.Append("mangle", r.mangleOutputChain(), "-j", r.chainName); err != nil {
+				return fmt.Errorf("failed to append group jump to shared OUTPUT chain: %w", err)
+			}
 		}
 	}
 
@@ -275,13 +362,19 @@ func (r *IPSetToLink) insertIPTablesRules(ipt *iptables.IPTables) error {
 		if err != nil {
 			return fmt.Errorf("failed to create override chain: %w", err)
 		}
-		for _, cidr := range r.overrideCIDRs {
-			err = ipt.Append("nat", ovrChain,
-				"-m", "mark", "--mark", markStr,
-				"-p", "tcp", "-d", cidr,
-				"-j", "REDIRECT", "--to-ports", strconv.Itoa(r.relayPort))
-			if err != nil {
-				return fmt.Errorf("failed to append override redirect rule: %w", err)
+		proofMark := strconv.FormatUint(uint64(relayConntrackProofFlag), 10)
+		proofMask := proofMark + "/" + proofMark
+		for _, iface := range r.nh.TrustedInputInterfaces {
+			for _, cidr := range r.overrideCIDRs {
+				match := []string{"-i", iface, "-m", "mark", "--mark", markStr, "-p", "tcp", "-d", cidr}
+				markerArgs := append(append([]string(nil), match...), "-j", "CONNMARK", "--set-xmark", proofMask)
+				if err := ipt.Append("nat", ovrChain, markerArgs...); err != nil {
+					return fmt.Errorf("failed to mark relay redirect provenance: %w", err)
+				}
+				err = ipt.Append("nat", ovrChain, append(match, "-j", "REDIRECT", "--to-ports", strconv.Itoa(r.relayPort))...)
+				if err != nil {
+					return fmt.Errorf("failed to append override redirect rule: %w", err)
+				}
 			}
 		}
 		err = ipt.Insert("nat", "PREROUTING", 1, "-j", ovrChain)
@@ -294,7 +387,80 @@ func (r *IPSetToLink) insertIPTablesRules(ipt *iptables.IPTables) error {
 	if err != nil {
 		return fmt.Errorf("failed to commit iptables rules: %w", err)
 	}
+	if r.overrideActive() && ipt.Proto() == iptables.ProtocolIPv4 {
+		r.redirectDetached = false
+	}
 	return nil
+}
+
+func ruleHasArgs(rule iptables.Rule, args ...string) bool {
+	if len(rule) != len(args) {
+		return false
+	}
+	for i, arg := range args {
+		if string(rule[i]) != arg {
+			return false
+		}
+	}
+	return true
+}
+
+func (r *IPSetToLink) deleteMangleOutputRules(ipt *iptables.IPTables) error {
+	if r.localOnly && (!r.overrideActive() || r.relayMark == 0) {
+		return nil
+	}
+	chain := r.mangleOutputChain()
+	live, err := ipt.GetCurrentRules()
+	if err != nil {
+		return fmt.Errorf("failed to inspect shared OUTPUT chain: %w", err)
+	}
+	liveRules, exists := live["mangle"][chain]
+	if !exists {
+		return nil
+	}
+	if err := ipt.RegisterChainPatch("mangle", chain); err != nil {
+		return fmt.Errorf("failed to register shared OUTPUT chain for cleanup: %w", err)
+	}
+	markRule := []string{"-m", "mark", "--mark", strconv.Itoa(int(r.relayMark)), "-j", "RETURN"}
+	groupRule := []string{"-j", r.chainName}
+	var errs []error
+	if r.overrideActive() && r.relayMark != 0 {
+		if err := ipt.Delete("mangle", chain, markRule...); err != nil {
+			errs = append(errs, fmt.Errorf("failed to remove relay OUTPUT bypass: %w", err))
+		}
+	}
+	if !r.localOnly {
+		if err := ipt.Delete("mangle", chain, groupRule...); err != nil {
+			errs = append(errs, fmt.Errorf("failed to remove group OUTPUT jump: %w", err))
+		}
+	}
+	remaining := 0
+	markRemoved, groupRemoved := false, false
+	for _, rule := range liveRules {
+		if r.overrideActive() && r.relayMark != 0 && !markRemoved && ruleHasArgs(rule, markRule...) {
+			markRemoved = true
+			continue
+		}
+		if !r.localOnly && !groupRemoved && ruleHasArgs(rule, groupRule...) {
+			groupRemoved = true
+			continue
+		}
+		remaining++
+	}
+	if remaining == 0 {
+		for _, rule := range live["mangle"]["OUTPUT"] {
+			if ruleHasArgs(rule, "-j", chain) {
+				if err := ipt.Delete("mangle", "OUTPUT", "-j", chain); err != nil {
+					errs = append(errs, fmt.Errorf("failed to unlink shared OUTPUT chain: %w", err))
+				}
+				break
+			}
+		}
+		if err := ipt.RegisterChainDelete("mangle", chain); err != nil {
+			errs = append(errs, fmt.Errorf("failed to remove shared OUTPUT chain: %w", err))
+		}
+	}
+	return errors.Join(errs...)
 }
 
 func (r *IPSetToLink) deleteIPTablesRules(ipt *iptables.IPTables) error {
@@ -340,16 +506,9 @@ func (r *IPSetToLink) deleteIPTablesRules(ipt *iptables.IPTables) error {
 		errs = append(errs, fmt.Errorf("failed to unlinking chain: %w", err))
 	}
 
-	// Mangle Output (64-док §5): зеркальный анлинк роутерного джампа
-	err = ipt.Delete("mangle", "OUTPUT", "-j", r.chainName)
-	if err != nil {
-		errs = append(errs, fmt.Errorf("failed to unlinking chain: %w", err))
-	}
-	if r.relayMark != 0 {
-		err = ipt.Delete("mangle", "OUTPUT", "-m", "mark", "--mark", strconv.Itoa(int(r.relayMark)), "-j", "ACCEPT")
-		if err != nil {
-			errs = append(errs, fmt.Errorf("failed to remove relay OUTPUT exclusion: %w", err))
-		}
+	// Relay exclusions and router classification share one owned chain.
+	if err := r.deleteMangleOutputRules(ipt); err != nil {
+		errs = append(errs, err)
 	}
 
 	/*
@@ -368,13 +527,8 @@ func (r *IPSetToLink) deleteIPTablesRules(ipt *iptables.IPTables) error {
 
 	// IP Override: анлинк и удаление перехвата (если функция была настроена)
 	if r.overrideActive() && ipt.Proto() == iptables.ProtocolIPv4 {
-		err = ipt.Delete("nat", "PREROUTING", "-j", r.chainName+"_ovr")
-		if err != nil {
-			errs = append(errs, fmt.Errorf("failed to unlinking override chain: %w", err))
-		}
-		err = ipt.RegisterChainDelete("nat", r.chainName+"_ovr")
-		if err != nil {
-			errs = append(errs, fmt.Errorf("failed to delete override chain: %w", err))
+		if err := r.disableOverrideRedirect(ipt); err != nil {
+			errs = append(errs, err)
 		}
 	}
 
@@ -445,33 +599,20 @@ func (r *IPSetToLink) insertIPRule() error {
 
 func (r *IPSetToLink) deleteIPRule() error {
 	var errs []error
-
-	if r.ip4Rule != nil {
-		err := netlink.RuleDel(r.ip4Rule)
-		if err != nil && !errors.Is(err, unix.ENOENT) {
-			errs = append(errs, fmt.Errorf("error while deleting rule: %w", err))
-		}
-		r.ip4Rule = nil
-	}
-
-	if r.ip6Rule != nil {
-		err := netlink.RuleDel(r.ip6Rule)
-		if err != nil && !errors.Is(err, unix.ENOENT) {
-			errs = append(errs, fmt.Errorf("error while deleting rule: %w", err))
-		}
-		r.ip6Rule = nil
-	}
-
-	for _, rule := range []*netlink.Rule{r.ovrRule4, r.ovrRule6} {
+	deleteRule := func(rule *netlink.Rule, label string) *netlink.Rule {
 		if rule == nil {
-			continue
+			return nil
 		}
 		if err := netlink.RuleDel(rule); err != nil && !errors.Is(err, unix.ENOENT) {
-			errs = append(errs, fmt.Errorf("error while deleting relay rule: %w", err))
+			errs = append(errs, fmt.Errorf("error while deleting %s rule: %w", label, err))
+			return rule
 		}
+		return nil
 	}
-	r.ovrRule4, r.ovrRule6 = nil, nil
-
+	r.ip4Rule = deleteRule(r.ip4Rule, "ipv4")
+	r.ip6Rule = deleteRule(r.ip6Rule, "ipv6")
+	r.ovrRule4 = deleteRule(r.ovrRule4, "relay ipv4")
+	r.ovrRule6 = deleteRule(r.ovrRule6, "relay ipv6")
 	return errors.Join(errs...)
 }
 
@@ -609,6 +750,7 @@ func (r *IPSetToLink) deleteIPRoute() error {
 		err := netlink.RouteDel(r.ip4Route[i])
 		if err != nil && !errors.Is(err, unix.ESRCH) {
 			errs = append(errs, fmt.Errorf("error while deleting route: %w", err))
+			continue
 		}
 		r.ip4Route[i] = nil
 	}
@@ -620,6 +762,7 @@ func (r *IPSetToLink) deleteIPRoute() error {
 		err := netlink.RouteDel(r.ip6Route[i])
 		if err != nil && !errors.Is(err, unix.ESRCH) {
 			errs = append(errs, fmt.Errorf("error while deleting route: %w", err))
+			continue
 		}
 		r.ip6Route[i] = nil
 	}
@@ -750,14 +893,21 @@ func (r *IPSetToLink) disable() error {
 	if !r.enabled.Load() {
 		return nil
 	}
-	defer r.enabled.Store(false)
-
-	var errs []error
-	errs = append(errs, r.deleteIPRoute())
-	errs = append(errs, r.deleteIPRule())
-	errs = append(errs, r.deleteIPTablesRules(r.nh.IPTables4))
-	errs = append(errs, r.deleteIPTablesRules(r.nh.IPTables6))
-	return errors.Join(errs...)
+	firewallErr := errors.Join(
+		r.deleteIPTablesRules(r.nh.IPTables4),
+		r.deleteIPTablesRules(r.nh.IPTables6),
+	)
+	if firewallErr != nil {
+		return firewallErr
+	}
+	if err := r.deleteIPRoute(); err != nil {
+		return err
+	}
+	if err := r.deleteIPRule(); err != nil {
+		return err
+	}
+	r.enabled.Store(false)
+	return nil
 }
 
 func (r *IPSetToLink) Disable() error {
@@ -774,13 +924,17 @@ func (r *IPSetToLink) ClearIfDisabled() error {
 	if r.enabled.Load() {
 		return nil
 	}
-
-	var errs []error
-	errs = append(errs, r.deleteIPRoute())
-	errs = append(errs, r.deleteIPRule())
-	errs = append(errs, r.deleteIPTablesRules(r.nh.IPTables4))
-	errs = append(errs, r.deleteIPTablesRules(r.nh.IPTables6))
-	return errors.Join(errs...)
+	firewallErr := errors.Join(
+		r.deleteIPTablesRules(r.nh.IPTables4),
+		r.deleteIPTablesRules(r.nh.IPTables6),
+	)
+	if firewallErr != nil {
+		return firewallErr
+	}
+	if err := r.deleteIPRoute(); err != nil {
+		return err
+	}
+	return r.deleteIPRule()
 }
 
 func (r *IPSetToLink) LinkUpHook(event netlink.LinkUpdate) error {

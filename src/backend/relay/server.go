@@ -3,9 +3,11 @@ package relay
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/netip"
+	"os"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -48,21 +50,27 @@ type Stats struct {
 // нельзя - один адрес может обслуживать несколько групп с разными
 // политиками).
 type groupListener struct {
-	id    string
-	port  int
-	ln    net.Listener
-	stats Stats
+	id         string
+	port       int
+	ln         net.Listener
+	stats      Stats
+	loopDone   chan struct{}
+	removeDone chan struct{}
+	connWg     sync.WaitGroup
+	portHold   *os.File
+	drained    bool
+	cleanupErr error
 }
 
 // connSession owns both sockets and its cancellable dial context.
 type connSession struct {
-	groupID string
-	ctx     context.Context
-	cancel  context.CancelFunc
-	mu      sync.Mutex
-	client  net.Conn
+	groupID  string
+	ctx      context.Context
+	cancel   context.CancelFunc
+	mu       sync.Mutex
+	client   net.Conn
 	upstream net.Conn
-	closed  bool
+	closed   bool
 }
 
 func (ss *connSession) setUpstream(conn net.Conn) bool {
@@ -111,16 +119,18 @@ type Server struct {
 
 	Stats Stats
 
-	mu      sync.Mutex
-	groups  map[string]*groupListener
+	mu       sync.Mutex
+	removeMu sync.Mutex
+	groups   map[string]*groupListener
+	closing  map[string]*groupListener
 	sessions map[*connSession]struct{}
-	slots   chan struct{}
-	loopWg  sync.WaitGroup // accept-loop'ы групп
-	connWg  sync.WaitGroup // обработчики соединений
-	ctx     context.Context
-	cancel  context.CancelFunc
+	slots    chan struct{}
+	loopWg   sync.WaitGroup // accept-loop'ы групп
+	connWg   sync.WaitGroup // обработчики соединений
+	ctx      context.Context
+	cancel   context.CancelFunc
 	stopDone chan struct{}
-	stopped bool
+	stopped  bool
 }
 
 // NewServer - сервер с дефолтами (lookupDst/dialFn - платформенные).
@@ -134,6 +144,7 @@ func NewServer(resolver DestinationResolver, route RouteProvider, logger func(fo
 		Route:     route,
 		Log:       logger,
 		groups:    map[string]*groupListener{},
+		closing:   map[string]*groupListener{},
 		sessions:  map[*connSession]struct{}{},
 		slots:     make(chan struct{}, maxConns),
 		lookupDst: originalDst,
@@ -148,39 +159,78 @@ func NewServer(resolver DestinationResolver, route RouteProvider, logger func(fo
 // listener того же порта не трогает; смена порта - пересоздание).
 // Запускает accept-loop группы; фоновых циклов кроме listener'ов нет.
 func (s *Server) EnsureGroup(id string, port int) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.stopped {
-		return errors.New("relay остановлен")
-	}
-	if g, ok := s.groups[id]; ok {
-		if g.port == port {
-			return nil
+	for {
+		s.mu.Lock()
+		if s.stopped {
+			s.mu.Unlock()
+			return errors.New("relay остановлен")
 		}
-		s.closeListenerLocked(g)
-		delete(s.groups, id)
+		if g := s.closing[id]; g != nil {
+			if g.cleanupErr != nil {
+				err := g.cleanupErr
+				s.mu.Unlock()
+				return fmt.Errorf("relay group removal is pending: %w", err)
+			}
+			done := g.removeDone
+			s.mu.Unlock()
+			<-done
+			continue
+		}
+		if g, ok := s.groups[id]; ok {
+			if g.port == port {
+				s.mu.Unlock()
+				return nil
+			}
+			s.mu.Unlock()
+			return fmt.Errorf("relay group %s port change requires RuleSet teardown", id)
+		}
+		ln, err := net.Listen("tcp", net.JoinHostPort("0.0.0.0", strconv.Itoa(port)))
+		if err != nil {
+			s.mu.Unlock()
+			return err
+		}
+		g := &groupListener{id: id, port: port, ln: ln, loopDone: make(chan struct{}), removeDone: make(chan struct{})}
+		s.groups[id] = g
+		// listener передаётся в accept loop напрямую (не через поле сервера):
+		// гонки Stop/Start по s.ln нет
+		s.loopWg.Add(1)
+		go s.acceptLoop(g)
+		s.mu.Unlock()
+		return nil
 	}
-	ln, err := net.Listen("tcp", net.JoinHostPort("0.0.0.0", strconv.Itoa(port)))
-	if err != nil {
-		return err
-	}
-	g := &groupListener{id: id, port: port, ln: ln}
-	s.groups[id] = g
-	// listener передаётся в accept loop напрямую (не через поле сервера):
-	// гонки Stop/Start по s.ln нет
-	s.loopWg.Add(1)
-	go s.acceptLoop(g)
-	return nil
 }
 
 // RemoveGroup - снять listener группы (перехват новых соединений группы
 // прекращён netfilter'ом до вызова); активные соединения группы
 // закрываются CloseGroupConnections.
 func (s *Server) RemoveGroup(id string) {
+	_ = s.RemoveGroupWithCleanup(id, nil)
+}
+
+func (s *Server) RemoveGroupWithCleanup(id string, cleanup func() error) error {
+	s.removeMu.Lock()
+	defer s.removeMu.Unlock()
+
 	s.mu.Lock()
-	if g, ok := s.groups[id]; ok {
-		s.closeListenerLocked(g)
+	g := s.groups[id]
+	if g != nil {
+		tcpListener, ok := g.ln.(*net.TCPListener)
+		if !ok {
+			s.mu.Unlock()
+			return errors.New("relay listener is not TCP")
+		}
+		hold, err := tcpListener.File()
+		if err != nil {
+			s.mu.Unlock()
+			return fmt.Errorf("reserve relay listener port: %w", err)
+		}
+		g.portHold = hold
+		g.cleanupErr = nil
 		delete(s.groups, id)
+		s.closing[id] = g
+		s.closeListenerLocked(g)
+	} else {
+		g = s.closing[id]
 	}
 	var victims []*connSession
 	for ss := range s.sessions {
@@ -188,10 +238,46 @@ func (s *Server) RemoveGroup(id string) {
 			victims = append(victims, ss)
 		}
 	}
+	if g != nil && g.cleanupErr != nil {
+		g.cleanupErr = nil
+		g.removeDone = make(chan struct{})
+	}
 	s.mu.Unlock()
+
 	for _, ss := range victims {
 		ss.close()
 	}
+	if g != nil && !g.drained {
+		<-g.loopDone
+		// Join the accept loop before the second pass so no new session can appear.
+		s.CloseGroupConnections(id)
+		g.connWg.Wait()
+		s.mu.Lock()
+		g.drained = true
+		s.mu.Unlock()
+	}
+	if cleanup != nil {
+		if err := cleanup(); err != nil {
+			if g != nil {
+				s.mu.Lock()
+				g.cleanupErr = err
+				close(g.removeDone)
+				s.mu.Unlock()
+			}
+			return err
+		}
+	}
+	if g != nil {
+		if g.portHold != nil {
+			_ = g.portHold.Close()
+			g.portHold = nil
+		}
+		s.mu.Lock()
+		delete(s.closing, id)
+		close(g.removeDone)
+		s.mu.Unlock()
+	}
+	return nil
 }
 
 // CloseGroupConnections - принудительно закрыть соединения группы
@@ -217,6 +303,9 @@ func (s *Server) CloseGroupConnections(id string) {
 // при shutdown демона (правила перехвата сняты до вызова - новых
 // перенаправлений нет). Лок сервера во время ожидания не удерживается.
 func (s *Server) Stop() {
+	s.removeMu.Lock()
+	defer s.removeMu.Unlock()
+
 	s.mu.Lock()
 	if s.stopped {
 		done := s.stopDone
@@ -261,11 +350,12 @@ func (s *Server) Stop() {
 
 // Status - снимок состояния relay для API: группы, порты, счётчики.
 type GroupStatus struct {
-	GroupID string `json:"groupId"`
-	Port    int    `json:"port"`
-	Active  int64  `json:"active"`
-	OK      int64  `json:"ok"`
-	Failed  int64  `json:"failed"`
+	GroupID    string `json:"groupId"`
+	Port       int    `json:"port"`
+	Active     int64  `json:"active"`
+	OK         int64  `json:"ok"`
+	Failed     int64  `json:"failed"`
+	ApplyError string `json:"applyError,omitempty"`
 }
 
 type ServerStatus struct {
@@ -320,6 +410,7 @@ func (s *Server) closeListenerLocked(g *groupListener) {
 
 func (s *Server) acceptLoop(g *groupListener) {
 	defer s.loopWg.Done()
+	defer close(g.loopDone)
 	for {
 		conn, err := g.ln.Accept()
 		if err != nil {
@@ -330,8 +421,10 @@ func (s *Server) acceptLoop(g *groupListener) {
 }
 
 func (s *Server) handle(g *groupListener, conn net.Conn) {
+	g.connWg.Add(1)
 	s.connWg.Add(1)
 	go func() {
+		defer g.connWg.Done()
 		defer s.connWg.Done()
 		s.handleConn(g, conn)
 	}()

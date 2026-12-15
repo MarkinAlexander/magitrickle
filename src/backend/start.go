@@ -148,13 +148,16 @@ func (a *App) Start(ctx context.Context) (err error) {
 		ipt.RegisterChainPatch("filter", "INPUT")
 		ipt.RegisterChainPatch("filter", "FORWARD")
 		ipt.RegisterChainPatch("mangle", "PREROUTING")
-		// OUTPUT - трафик самого роутера (dns-proxy, зонды): группы
-		// маркируют его нативно, ручные джампы больше не нужны (64-док §5)
+		// OUTPUT - router-originated traffic, classified through the owned
+		// shared chain so relay sockets can skip MT classification.
 		ipt.RegisterChainPatch("mangle", "OUTPUT")
 		ipt.RegisterChainPatch("nat", "PREROUTING")
 		ipt.RegisterChainPatch("nat", "POSTROUTING")
 	}
 
+	if err := a.nfHelper.DeleteRelayConntrack(a.nfHelper.StartIdx); err != nil {
+		return fmt.Errorf("failed to remove stale relay connections before firewall cleanup: %w", err)
+	}
 	if err := a.nfHelper.CleanIPTables(); err != nil {
 		return fmt.Errorf("failed to clear iptables: %w", err)
 	}
@@ -194,6 +197,7 @@ func (a *App) Start(ctx context.Context) (err error) {
 	a.startDNSListeners(newCtx, errChan)
 
 	linkNames, absent := resolveLinks(a.config.Link, linkExists, lanFallbackNames)
+	a.nfHelper.TrustedInputInterfaces = append([]string(nil), linkNames...)
 	if len(absent) > 0 {
 		log.Warn().Strs("link", absent).Strs("resolved", linkNames).
 			Msg("link not found in system, taking LAN addresses from fallback interface")
@@ -226,6 +230,7 @@ func (a *App) Start(ctx context.Context) (err error) {
 	// всё начиналось заново; на Кинетике ndm при загрузке ещё и стирает
 	// прыжки под ногами). Теперь провал группы логируется и группа будет
 	// достроена reconcile-тиком.
+	a.nfMu.Lock()
 	var bootErrs []error
 	for _, group := range a.ruleSetSnapshot() {
 		if err := group.Enable(); err != nil {
@@ -245,9 +250,18 @@ func (a *App) Start(ctx context.Context) (err error) {
 	// listener'ы и таблицы резолвера relay - после включения групп
 	// (восстановление IP Override после перезапуска, ТЗ §24.2.4)
 	a.syncRelay()
+	a.nfMu.Unlock()
 	defer func() {
+		a.nfMu.Lock()
+		defer a.nfMu.Unlock()
 		for _, group := range a.ruleSetSnapshot() {
-			_ = group.Disable()
+			group := group
+			retryShutdownCleanup(func() error { return group.Disable() }, time.Second, func(err error, attempt int) {
+				if attempt == 1 || attempt%30 == 0 {
+					log.Error().Err(err).Str("group", group.DisplayName()).Int("attempt", attempt).
+						Msg("shutdown is waiting for relay interception cleanup before closing listeners")
+				}
+			})
 		}
 	}()
 
@@ -273,6 +287,23 @@ func (a *App) Start(ctx context.Context) (err error) {
 		case <-ctx.Done():
 			return nil
 		}
+	}
+}
+
+// retryShutdownCleanup keeps relay listeners alive until interception and
+// routing cleanup succeeds. It runs synchronously during shutdown.
+func retryShutdownCleanup(cleanup func() error, retryInterval time.Duration, report func(error, int)) {
+	attempt := 0
+	for {
+		if err := cleanup(); err == nil {
+			return
+		} else {
+			attempt++
+			if report != nil {
+				report(err, attempt)
+			}
+		}
+		time.Sleep(retryInterval)
 	}
 }
 

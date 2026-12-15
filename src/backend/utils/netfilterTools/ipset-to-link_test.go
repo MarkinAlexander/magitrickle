@@ -3,6 +3,7 @@
 package netfilterTools
 
 import (
+	"errors"
 	"net/netip"
 	"reflect"
 	"testing"
@@ -11,6 +12,18 @@ import (
 
 	"github.com/vishvananda/netlink"
 )
+
+type failingRestoreIPTables struct {
+	*iptables.FakeIPTables
+	fail bool
+}
+
+func (f *failingRestoreIPTables) Restore(data []byte) error {
+	if f.fail {
+		return errors.New("injected restore failure")
+	}
+	return f.FakeIPTables.Restore(data)
+}
 
 // helper: новый fake с зарегистрированными builtin-цепочками (как при
 // старте Helper) - insertIPTablesRules прыгает во все четыре
@@ -37,7 +50,7 @@ func newTestIPTables(proto iptables.Protocol) (*iptables.FakeIPTables, *iptables
 func TestSourceGuardRule(t *testing.T) {
 	dst := &IPSet{ipsetName: "mt_0a1b2c3d"}
 	src := &IPSet{ipsetName: "mt_0a1b2c3d_src"}
-	nh := &Helper{ChainPrefix: "MT_"}
+	nh := &Helper{ChainPrefix: "MT_", TrustedInputInterfaces: []string{"br-lan"}}
 
 	link := nh.IPSetToLink("0a1b2c3d", "nwg0", dst, src, false)
 
@@ -75,7 +88,7 @@ func TestSourceGuardRule(t *testing.T) {
 // без списка источников guard не ставится
 func TestNoSourceGuardWithoutSrcSet(t *testing.T) {
 	dst := &IPSet{ipsetName: "mt_0a1b2c3d"}
-	nh := &Helper{ChainPrefix: "MT_"}
+	nh := &Helper{ChainPrefix: "MT_", TrustedInputInterfaces: []string{"br-lan"}}
 
 	link := nh.IPSetToLink("0a1b2c3d", "nwg0", dst, nil, false)
 	fake, ipt := newTestIPTables(iptables.ProtocolIPv4)
@@ -97,7 +110,7 @@ func TestNoSourceGuardWithoutSrcSet(t *testing.T) {
 // ставится в начало (Keenetic: до завершающих verdict цепочек NDM)
 func TestOverrideRedirectRules(t *testing.T) {
 	dst := &IPSet{ipsetName: "mt_0a1b2c3d"}
-	nh := &Helper{ChainPrefix: "MT_"}
+	nh := &Helper{ChainPrefix: "MT_", TrustedInputInterfaces: []string{"br-lan"}}
 
 	link := nh.IPSetToLink("0a1b2c3d", "nwg0", dst, nil, false)
 	link.SetOverride([]netip.Prefix{
@@ -117,26 +130,39 @@ func TestOverrideRedirectRules(t *testing.T) {
 	if len(jump) == 0 || !reflect.DeepEqual(jump[0], []string{"-j", "MT_0a1b2c3d_ovr"}) {
 		t.Fatalf("override jump not first in nat PREROUTING: %v", jump)
 	}
-	wantOutput := [][]string{{"-m", "mark", "--mark", "5432", "-j", "ACCEPT"}, {"-j", "MT_0a1b2c3d"}}
+	wantOutput := [][]string{{"-j", "MT_OUTPUT"}}
 	if got := fake.GetRules("mangle", "OUTPUT"); !reflect.DeepEqual(got, wantOutput) {
-		t.Fatalf("relay exclusion should be one exact OUTPUT rule: got %v want %v", got, wantOutput)
+		t.Fatalf("OUTPUT should enter the owned classifier chain once: got %v want %v", got, wantOutput)
+	}
+	wantRelayOutput := [][]string{{"-m", "mark", "--mark", "5432", "-j", "RETURN"}, {"-j", "MT_0a1b2c3d"}}
+	if got := fake.GetRules("mangle", "MT_OUTPUT"); !reflect.DeepEqual(got, wantRelayOutput) {
+		t.Fatalf("owned OUTPUT chain must bypass only MT classification for relay sockets: got %v want %v", got, wantRelayOutput)
 	}
 
 	rules := fake.GetRules("nat", "MT_0a1b2c3d_ovr")
-	if len(rules) != 3 {
-		t.Fatalf("override rules %d, want 3: %v", len(rules), rules)
+	if len(rules) != 6 {
+		t.Fatalf("override rules %d, want marker+REDIRECT for each of 3 prefixes: %v", len(rules), rules)
 	}
-	want := []string{"-m", "mark", "--mark", "0", "-p", "tcp", "-d", "149.154.175.100/32", "-j", "REDIRECT", "--to-ports", "9050"}
-	if !reflect.DeepEqual(rules[0], want) {
-		t.Fatalf("redirect rule:\n got %v\nwant %v", rules[0], want)
+	for i, prefix := range []string{"149.154.175.100/32", "149.154.175.101/32", "149.154.160.0/20"} {
+		wantMarker := []string{"-i", "br-lan", "-m", "mark", "--mark", "0", "-p", "tcp", "-d", prefix, "-j", "CONNMARK", "--set-xmark", "2147483648/2147483648"}
+		if !reflect.DeepEqual(rules[i*2], wantMarker) {
+			t.Fatalf("redirect provenance marker for %s:\n got %v\nwant %v", prefix, rules[i*2], wantMarker)
+		}
+		wantRedirect := []string{"-i", "br-lan", "-m", "mark", "--mark", "0", "-p", "tcp", "-d", prefix, "-j", "REDIRECT", "--to-ports", "9050"}
+		if !reflect.DeepEqual(rules[i*2+1], wantRedirect) {
+			t.Fatalf("redirect rule order or prefix changed:\n got %v\nwant %v", rules[i*2+1], wantRedirect)
+		}
 	}
-	want[7] = "149.154.175.101/32"
-	if !reflect.DeepEqual(rules[1], want) {
-		t.Fatalf("redirect rule order changed:\n got %v\nwant %v", rules[1], want)
+	saveMark := []string{"-m", "set", "--match-set", "mt_0a1b2c3d_4", "dst", "-j", "CONNMARK", "--save-mark", "--nfmask", "2147483647", "--ctmask", "2147483647"}
+	foundSaveMark := false
+	for _, rule := range fake.GetRules("mangle", "MT_0a1b2c3d") {
+		if reflect.DeepEqual(rule, saveMark) {
+			foundSaveMark = true
+			break
+		}
 	}
-	want[7] = "149.154.160.0/20"
-	if !reflect.DeepEqual(rules[2], want) {
-		t.Fatalf("redirect rule was not masked canonically:\n got %v\nwant %v", rules[2], want)
+	if !foundSaveMark {
+		t.Fatal("override group save-mark must preserve the relay provenance bit")
 	}
 
 	// очистка: анлинк PREROUTING и удаление ovr-цепочки
@@ -149,6 +175,9 @@ func TestOverrideRedirectRules(t *testing.T) {
 	if out := fake.GetRules("mangle", "OUTPUT"); len(out) != 0 {
 		t.Fatalf("relay OUTPUT exclusion survived disable: %v", out)
 	}
+	if out := fake.GetRules("mangle", "MT_OUTPUT"); len(out) != 0 {
+		t.Fatalf("shared OUTPUT chain survived disable: %v", out)
+	}
 	if rules := fake.GetRules("filter", "INPUT"); len(rules) != 0 {
 		t.Fatalf("relay INPUT guard survived disable: %v", rules)
 	}
@@ -158,7 +187,7 @@ func TestOverrideRedirectRules(t *testing.T) {
 // версии - IPv4, REDIRECT по IPv6-целям не нужен (этап FakeIP/UDP)
 func TestOverrideRedirectIPv4Only(t *testing.T) {
 	dst := &IPSet{ipsetName: "mt_0a1b2c3d"}
-	nh := &Helper{ChainPrefix: "MT_"}
+	nh := &Helper{ChainPrefix: "MT_", TrustedInputInterfaces: []string{"br-lan"}}
 
 	link := nh.IPSetToLink("0a1b2c3d", "nwg0", dst, nil, false)
 	link.SetOverride([]netip.Prefix{netip.MustParsePrefix("149.154.175.100/32")}, 9050)
@@ -176,7 +205,7 @@ func TestOverrideRedirectIPv4Only(t *testing.T) {
 // частично применённую конфигурацию)
 func TestSetOverrideValidation(t *testing.T) {
 	dst := &IPSet{ipsetName: "mt_0a1b2c3d"}
-	nh := &Helper{ChainPrefix: "MT_"}
+	nh := &Helper{ChainPrefix: "MT_", TrustedInputInterfaces: []string{"br-lan"}}
 	link := nh.IPSetToLink("0a1b2c3d", "nwg0", dst, nil, false)
 
 	if err := link.SetOverride([]netip.Prefix{netip.MustParsePrefix("149.154.175.100/32")}, 0); err == nil {
@@ -209,15 +238,17 @@ func TestMarkAllocatorRespectsExactAndMaskedRules(t *testing.T) {
 
 func TestOverrideListenerInputGuard(t *testing.T) {
 	dst := &IPSet{ipsetName: "mt_0a1b2c3d"}
-	nh := &Helper{ChainPrefix: "MT_"}
+	nh := &Helper{ChainPrefix: "MT_", TrustedInputInterfaces: []string{"br-lan"}}
 	link := nh.IPSetToLink("0a1b2c3d", "nwg0", dst, nil, false)
 	link.mark = 123
 	link.SetOverride([]netip.Prefix{netip.MustParsePrefix("149.154.160.0/20"), netip.MustParsePrefix("149.154.175.100/32")}, 9050)
 	fake, ipt := newTestIPTables(iptables.ProtocolIPv4)
-	if err := link.insertIPTablesRules(ipt); err != nil { t.Fatal(err) }
+	if err := link.insertIPTablesRules(ipt); err != nil {
+		t.Fatal(err)
+	}
 	want := [][]string{
-		{"-p", "tcp", "--dport", "9050", "-m", "mark", "--mark", "123", "-m", "conntrack", "--ctorigdst", "149.154.160.0/20", "-j", "ACCEPT"},
-		{"-p", "tcp", "--dport", "9050", "-m", "mark", "--mark", "123", "-m", "conntrack", "--ctorigdst", "149.154.175.100/32", "-j", "ACCEPT"},
+		{"-i", "br-lan", "-p", "tcp", "--dport", "9050", "-m", "mark", "--mark", "123", "-m", "connmark", "--mark", "2147483648/2147483648", "-m", "conntrack", "--ctorigdst", "149.154.160.0/20", "-j", "ACCEPT"},
+		{"-i", "br-lan", "-p", "tcp", "--dport", "9050", "-m", "mark", "--mark", "123", "-m", "connmark", "--mark", "2147483648/2147483648", "-m", "conntrack", "--ctorigdst", "149.154.175.100/32", "-j", "ACCEPT"},
 		{"-p", "tcp", "--dport", "9050", "-j", "DROP"},
 	}
 	if got := fake.GetRules("filter", "INPUT"); !reflect.DeepEqual(got, [][]string{{"-j", "MT_0a1b2c3d_relay"}}) {
@@ -247,7 +278,7 @@ func TestOverrideListenerInputGuard(t *testing.T) {
 func TestTerminalAcceptAfterSaveMark(t *testing.T) {
 	dst := &IPSet{ipsetName: "mt_0a1b2c3d"}
 	src := &IPSet{ipsetName: "mt_0a1b2c3d_src"}
-	nh := &Helper{ChainPrefix: "MT_"}
+	nh := &Helper{ChainPrefix: "MT_", TrustedInputInterfaces: []string{"br-lan"}}
 
 	link := nh.IPSetToLink("0a1b2c3d", "nwg0", dst, src, false)
 	fake, ipt := newTestIPTables(iptables.ProtocolIPv4)
@@ -293,31 +324,30 @@ func TestTerminalAcceptAfterSaveMark(t *testing.T) {
 // самого роутера больше не зависит от ручных правил
 func TestMangleOutputJump(t *testing.T) {
 	dst := &IPSet{ipsetName: "mt_0a1b2c3d"}
-	nh := &Helper{ChainPrefix: "MT_"}
+	nh := &Helper{ChainPrefix: "MT_", TrustedInputInterfaces: []string{"br-lan"}}
 
 	link := nh.IPSetToLink("0a1b2c3d", "nwg0", dst, nil, false)
 	fake, ipt := newTestIPTables(iptables.ProtocolIPv4)
 	if err := link.insertIPTablesRules(ipt); err != nil {
 		t.Fatalf("insertIPTablesRules: %v", err)
 	}
-	want := []string{"-j", "MT_0a1b2c3d"}
-	var found bool
-	for _, r := range fake.GetRules("mangle", "OUTPUT") {
-		if reflect.DeepEqual(r, want) {
-			found = true
-		}
+
+	rootJump := []string{"-j", "MT_OUTPUT"}
+	if !reflect.DeepEqual(fake.GetRules("mangle", "OUTPUT"), [][]string{rootJump}) {
+		t.Fatalf("shared OUTPUT jump missing: %v", fake.GetRules("mangle", "OUTPUT"))
 	}
-	if !found {
-		t.Fatalf("OUTPUT jump missing: %v", fake.GetRules("mangle", "OUTPUT"))
+	if got := fake.GetRules("mangle", "MT_OUTPUT"); !reflect.DeepEqual(got, [][]string{{"-j", "MT_0a1b2c3d"}}) {
+		t.Fatalf("group jump missing from shared OUTPUT chain: %v", got)
 	}
 
 	if err := link.deleteIPTablesRules(ipt); err != nil {
 		t.Fatalf("deleteIPTablesRules: %v", err)
 	}
-	for _, r := range fake.GetRules("mangle", "OUTPUT") {
-		if reflect.DeepEqual(r, want) {
-			t.Fatalf("OUTPUT jump survived delete")
-		}
+	if got := fake.GetRules("mangle", "OUTPUT"); len(got) != 0 {
+		t.Fatalf("shared OUTPUT jump survived delete: %v", got)
+	}
+	if got := fake.GetRules("mangle", "MT_OUTPUT"); len(got) != 0 {
+		t.Fatalf("shared OUTPUT chain survived delete: %v", got)
 	}
 }
 
@@ -325,7 +355,7 @@ func TestMangleOutputJump(t *testing.T) {
 // затора 21.11), остальные точки подключения и тело цепочки - как обычно
 func TestLocalOnlyNoOutputJump(t *testing.T) {
 	dst := &IPSet{ipsetName: "mt_0a1b2c3d"}
-	nh := &Helper{ChainPrefix: "MT_"}
+	nh := &Helper{ChainPrefix: "MT_", TrustedInputInterfaces: []string{"br-lan"}}
 
 	link := nh.IPSetToLink("0a1b2c3d", "nwg0", dst, nil, true)
 	fake, ipt := newTestIPTables(iptables.ProtocolIPv4)
@@ -358,7 +388,7 @@ func TestLocalOnlyNoOutputJump(t *testing.T) {
 // флип флага на пересборке: localOnly=false возвращает OUTPUT-прыжок
 func TestLocalOnlyFlipRestoresOutputJump(t *testing.T) {
 	dst := &IPSet{ipsetName: "mt_0a1b2c3d"}
-	nh := &Helper{ChainPrefix: "MT_"}
+	nh := &Helper{ChainPrefix: "MT_", TrustedInputInterfaces: []string{"br-lan"}}
 
 	fake, ipt := newTestIPTables(iptables.ProtocolIPv4)
 	link := nh.IPSetToLink("0a1b2c3d", "nwg0", dst, nil, true)
@@ -373,14 +403,73 @@ func TestLocalOnlyFlipRestoresOutputJump(t *testing.T) {
 	if err := link2.insertIPTablesRules(ipt); err != nil {
 		t.Fatalf("insert after flip: %v", err)
 	}
-	want := []string{"-j", "MT_0a1b2c3d"}
-	var found bool
-	for _, r := range fake.GetRules("mangle", "OUTPUT") {
-		if reflect.DeepEqual(r, want) {
-			found = true
+	if got := fake.GetRules("mangle", "OUTPUT"); !reflect.DeepEqual(got, [][]string{{"-j", "MT_OUTPUT"}}) {
+		t.Fatalf("shared OUTPUT jump missing after flip: %v", got)
+	}
+	if got := fake.GetRules("mangle", "MT_OUTPUT"); !reflect.DeepEqual(got, [][]string{{"-j", "MT_0a1b2c3d"}}) {
+		t.Fatalf("group jump missing after flip: %v", got)
+	}
+}
+
+func TestDisableOverrideRedirectKeepsLiveRedirectOnCommitFailure(t *testing.T) {
+	base := iptables.NewFakeIPTables(iptables.ProtocolIPv4)
+	failing := &failingRestoreIPTables{FakeIPTables: base}
+	ipt := iptables.NewIPTables(failing)
+	for _, tc := range [][2]string{{"filter", "FORWARD"}, {"filter", "INPUT"}, {"mangle", "PREROUTING"}, {"mangle", "OUTPUT"}, {"nat", "PREROUTING"}, {"nat", "POSTROUTING"}} {
+		if err := ipt.RegisterChainPatch(tc[0], tc[1]); err != nil {
+			t.Fatal(err)
 		}
 	}
-	if !found {
-		t.Fatalf("OUTPUT jump missing after flip: %v", fake.GetRules("mangle", "OUTPUT"))
+	nh := &Helper{ChainPrefix: "MT_", IPTables4: ipt, TrustedInputInterfaces: []string{"br-lan"}}
+	link := nh.IPSetToLink("0a1b2c3d", "nwg0", &IPSet{ipsetName: "mt_0a1b2c3d"}, nil, false)
+	if err := link.SetOverride([]netip.Prefix{netip.MustParsePrefix("149.154.175.100/32")}, 9050); err != nil {
+		t.Fatal(err)
+	}
+	link.relayMark = 5432
+	if err := link.insertIPTablesRules(ipt); err != nil {
+		t.Fatalf("initial rules: %v", err)
+	}
+	failing.fail = true
+	if err := link.DisableOverrideRedirect(); err == nil {
+		t.Fatal("expected injected netfilter commit error")
+	}
+	if got := base.GetRules("nat", "PREROUTING"); !reflect.DeepEqual(got, [][]string{{"-j", "MT_0a1b2c3d_ovr"}}) {
+		t.Fatalf("live REDIRECT jump was lost despite failed commit: %v", got)
+	}
+	failing.fail = false
+	if err := link.DisableOverrideRedirect(); err != nil {
+		t.Fatalf("retry redirect removal: %v", err)
+	}
+	if got := base.GetRules("nat", "PREROUTING"); len(got) != 0 {
+		t.Fatalf("REDIRECT jump survived successful retry: %v", got)
+	}
+}
+
+func TestDisableKeepsRouteWhenNetfilterRemovalFails(t *testing.T) {
+	base := iptables.NewFakeIPTables(iptables.ProtocolIPv4)
+	failing := &failingRestoreIPTables{FakeIPTables: base}
+	ipt := iptables.NewIPTables(failing)
+	for _, tc := range [][2]string{{"filter", "FORWARD"}, {"filter", "INPUT"}, {"mangle", "PREROUTING"}, {"mangle", "OUTPUT"}, {"nat", "PREROUTING"}, {"nat", "POSTROUTING"}} {
+		if err := ipt.RegisterChainPatch(tc[0], tc[1]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	nh := &Helper{ChainPrefix: "MT_", IPTables4: ipt, TrustedInputInterfaces: []string{"br-lan"}}
+	link := nh.IPSetToLink("0a1b2c3d", "nwg0", &IPSet{ipsetName: "mt_0a1b2c3d"}, nil, false)
+	if err := link.SetOverride([]netip.Prefix{netip.MustParsePrefix("149.154.175.100/32")}, 9050); err != nil {
+		t.Fatal(err)
+	}
+	link.relayMark = 5432
+	link.enabled.Store(true)
+	if err := link.insertIPTablesRules(ipt); err != nil {
+		t.Fatalf("initial rules: %v", err)
+	}
+	failing.fail = true
+	if err := link.Disable(); err == nil {
+		t.Fatal("expected injected netfilter commit error")
+	}
+	mark, device, ok := link.RelayRoute()
+	if !link.enabled.Load() || !ok || mark != 5432 || device != "nwg0" {
+		t.Fatalf("route was released after failed Netfilter cleanup: enabled=%v mark=%d device=%q ok=%v", link.enabled.Load(), mark, device, ok)
 	}
 }

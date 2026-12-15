@@ -417,15 +417,149 @@ func TestServerRemoveGroupCancelsDial(t *testing.T) {
 		close(canceled)
 		return nil, ctx.Err()
 	}
-	if err := srv.EnsureGroup("group-1", port); err != nil { t.Fatal(err) }
+	if err := srv.EnsureGroup("group-1", port); err != nil {
+		t.Fatal(err)
+	}
 	defer srv.Stop()
 	conn, err := net.Dial("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
-	if err != nil { t.Fatal(err) }
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer conn.Close()
-	select { case <-started: case <-time.After(time.Second): t.Fatal("dial did not start") }
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("dial did not start")
+	}
 	srv.RemoveGroup("group-1")
 	srv.CloseGroupConnections("group-1")
-	select { case <-canceled: case <-time.After(time.Second): t.Fatal("group removal did not cancel dial") }
+	select {
+	case <-canceled:
+	case <-time.After(time.Second):
+		t.Fatal("group removal did not cancel dial")
+	}
+}
+
+func TestServerRemoveGroupWaitsForCanceledDialHandler(t *testing.T) {
+	srv := NewServer(stubResolver{targets: map[string]netip.Addr{"149.154.167.50": netip.MustParseAddr("192.0.2.1")}}, func(string) (uint32, string, bool) { return 1, "wg0", true }, nil)
+	port := freePort(t)
+	srv.lookupDst = func(net.Conn) (netip.AddrPort, error) { return netip.MustParseAddrPort("149.154.167.50:443"), nil }
+	started, canceled, allowReturn := make(chan struct{}), make(chan struct{}), make(chan struct{}, 1)
+	release := func() {
+		select {
+		case allowReturn <- struct{}{}:
+		default:
+		}
+	}
+	peer, dialResult := net.Pipe()
+	defer peer.Close()
+	srv.dialFn = func(ctx context.Context, _ uint32, _ string, _ netip.AddrPort) (net.Conn, error) {
+		close(started)
+		<-ctx.Done()
+		close(canceled)
+		<-allowReturn
+		return dialResult, nil
+	}
+	if err := srv.EnsureGroup("group-1", port); err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Stop()
+	conn, err := net.Dial("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("dial did not start")
+	}
+	removed := make(chan struct{})
+	go func() {
+		srv.RemoveGroup("group-1")
+		close(removed)
+	}()
+	select {
+	case <-canceled:
+	case <-time.After(time.Second):
+		t.Fatal("group removal did not cancel dial")
+	}
+	returnedEarly := false
+	select {
+	case <-removed:
+		returnedEarly = true
+	case <-time.After(100 * time.Millisecond):
+	}
+	release()
+	select {
+	case <-removed:
+	case <-time.After(time.Second):
+		t.Fatal("RemoveGroup did not wait for handler completion")
+	}
+	peer.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
+	if _, err := peer.Read(make([]byte, 1)); err == nil || (!errors.Is(err, net.ErrClosed) && !errors.Is(err, io.EOF)) {
+		t.Fatalf("late dial result was not closed: %v", err)
+	}
+	srv.mu.Lock()
+	sessions := len(srv.sessions)
+	srv.mu.Unlock()
+	if sessions != 0 || len(srv.slots) != 0 {
+		t.Fatalf("resources remain after removal: sessions=%d slots=%d", sessions, len(srv.slots))
+	}
+	if returnedEarly {
+		t.Fatal("RemoveGroup returned before the canceled dial handler finished")
+	}
+}
+
+func TestRemoveGroupWithCleanupKeepsPortReservedUntilCleanupSucceeds(t *testing.T) {
+	srv := NewServer(nil, nil, nil)
+	port := freePort(t)
+	if err := srv.EnsureGroup("group-1", port); err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Stop()
+	cleanupErr := errors.New("injected conntrack cleanup failure")
+	portWasHeld := false
+	err := srv.RemoveGroupWithCleanup("group-1", func() error {
+		probe, err := net.Listen("tcp", net.JoinHostPort("0.0.0.0", strconv.Itoa(port)))
+		if err == nil {
+			_ = probe.Close()
+			return errors.New("relay port was released before cleanup")
+		}
+		portWasHeld = true
+		return cleanupErr
+	})
+	if !errors.Is(err, cleanupErr) || !portWasHeld {
+		t.Fatalf("cleanup did not run with the port reserved: err=%v held=%v", err, portWasHeld)
+	}
+	if probe, err := net.Listen("tcp", net.JoinHostPort("0.0.0.0", strconv.Itoa(port))); err == nil {
+		_ = probe.Close()
+		t.Fatal("port became available after failed cleanup")
+	}
+	if err := srv.RemoveGroupWithCleanup("group-1", nil); err != nil {
+		t.Fatalf("retry removal: %v", err)
+	}
+	probe, err := net.Listen("tcp", net.JoinHostPort("0.0.0.0", strconv.Itoa(port)))
+	if err != nil {
+		t.Fatalf("port remained reserved after cleanup: %v", err)
+	}
+	_ = probe.Close()
+}
+
+func TestEnsureGroupRejectsPortChangeOutsideRuleSetLifecycle(t *testing.T) {
+	srv := NewServer(nil, nil, nil)
+	port := freePort(t)
+	if err := srv.EnsureGroup("group-1", port); err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Stop()
+	if err := srv.EnsureGroup("group-1", freePort(t)); err == nil {
+		t.Fatal("port change bypassed the group teardown lifecycle")
+	}
+	status := srv.Snapshot()
+	if len(status.Groups) != 1 || status.Groups[0].Port != port {
+		t.Fatalf("existing listener changed after rejected port update: %+v", status)
+	}
 }
 
 func TestServerClosesDialResultOnError(t *testing.T) {

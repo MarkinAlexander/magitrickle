@@ -16,6 +16,11 @@ control plane) управляет настройками через REST API и 
 роутера). Через userspace проходит только трафик, которому нужна подмена;
 обычная маршрутизация остаётся нативной (ядро).
 
+Поддерживаемые runtime-цели MagiTrickle для этой интеграции — Linux-сборки
+Entware/Keenetic и OpenWrt. Non-Linux runtime не поддерживается; conntrack
+cleanup требует Linux и на других ОС намеренно возвращает ошибку, а не
+объявляет очистку выполненной.
+
 ## 2. Пайплайн
 
 ```text
@@ -51,7 +56,7 @@ control plane) управляет настройками через REST API и 
 | `src/backend/relay/resolver.go` | `StaticResolver` (атомарный снапшот), `CompileRules`, `ParseSource` (IPv4/IPv4-CIDR; IPv6-источники отклоняются), `ParseTarget` (IPv4/IPv6), `ErrNoRule`; интерфейс `DestinationResolver` - точка расширения FakeIP |
 | `src/backend/relay/dial_linux.go`, `dial_other.go`, `getsockopt_*.go` | платформенный dial: `SO_MARK` (+`SO_BINDTODEVICE` при необходимости); `SO_ORIGINAL_DST` через getsockopt 80; 386 - socketcall (`getsockopt_386.go`) |
 | `src/backend/relay_app.go` | жизненный цикл: `syncRelay` использует скомпилированный снимок RuleSet, bind listener до REDIRECT, `SyncRelay`, `RelayStatus`; порт выбирается по группе и его фактическую доступность подтверждает `net.Listen` |
-| `src/backend/utils/netfilterTools/ipset-to-link.go` | Netfilter-интеграция: relay-mark выделяется существующим аллокатором MT с проверкой существующих masked fwmark rules (фиксированный диапазон удалён); compiled IPv4-префиксы используются для `SetOverride`; INPUT guard-chain разрешает только ожидаемый group mark + conntrack original destination, затем блокирует прямые подключения; OUTPUT исключение ставится только при активном override; REDIRECT — в начале nat PREROUTING |
+| `src/backend/utils/netfilterTools/ipset-to-link.go` | Netfilter-интеграция: relay-mark выделяется существующим аллокатором MT; INPUT guard разрешает только доверенный интерфейс, mark группы, conntrack provenance-флаг и original destination; остальные подключения к порту блокируются; relay bypass и групповые правила размещаются в общей принадлежащей MT цепочке `MT_OUTPUT`; REDIRECT — в начале nat PREROUTING |
 | `src/backend/models/group.go`, `config.go` | модель: `Group.IpOverride *OverrideSettings{Enabled, Rules []OverrideRule{On *bool, Sources, Target}}`, `RuleOn()` (nil = включено) |
 | `src/backend/api/v1/` | API: `ipOverride` в запросах групп (nil = сохранить существующее), `GET /api/v1/relay/status`, хендлеры в `handlers.go`, роут в `router.go` |
 
@@ -61,10 +66,12 @@ control plane) управляет настройками через REST API и 
   Второй механизм классификации не создаётся: решение о группе принято
   существующей логикой MT (приоритеты, ограничения по источникам).
   UDP не перехватывается (этап 2).
-- **Relay-сокеты не классифицируются повторно.** Для каждой реально
-  включённой relay-группы в начало mangle OUTPUT добавляется точное
-  исключение по выделенной relay-марке; при выключенном IP Override этих
-  правил нет. Марки не резервируются фиксированным диапазоном.
+- **Relay-сокеты не классифицируются повторно.** Точные RETURN-исключения
+  по relay-марке находятся в общей именованной цепочке `MT_OUTPUT`.
+  RETURN завершает только классификацию MagiTrickle, не прекращая обработку
+  пакета другими компонентами. Цепочка очищается существующим
+  `CleanIPTables()` и восстанавливается reconcile; при выключенном IP Override
+  relay bypass-правил нет.
 - **REDIRECT в nat PREROUTING позицию 1** (jump из начала цепочки):
   на Keenetic REDIRECT должен исполниться до завершающих verdict-цепочек
   NDM (проверено live на прежней реализации MAWG).
@@ -91,9 +98,17 @@ control plane) управляет настройками через REST API и 
   числе при ошибке чтения адресов интерфейсов), а dial проверяет текущую
   маршрутизацию и привязывается к interface. Это не заменяет проверку
   реального firewall/NAT на устройстве; синтетические unit-тесты её не доказывают.
-- **Смена маршрутизации группы** пересоздаёт RuleSet: старый listener и его
-  сессии закрываются до снятия mark/table. Смена только IP Override также
-  пересобирает RuleSet в текущем API и может завершить существующие соединения.
+- **Отключение группы** сначала снимает REDIRECT. Затем блокируются новые
+  relay-сессии, отменяются dial, закрываются соединения и дожидаются handlers;
+  удаляются только TCP conntrack-записи с relay provenance bit, mark группы и
+  destination внутри override prefixes; порт удерживается до успешной очистки,
+  затем освобождаются mark/table и
+  listener. Если Netfilter/conntrack cleanup временно не проходит, состояние
+  не считается выключенным; штатный shutdown ждёт успешной очистки до остановки
+  relay-сервера. При аварийном завершении startup удаляет TCP conntrack-потоки
+  с relay provenance bit и mark из диапазона MT до `CleanIPTables()`.
+- **Смена маршрутизации группы** пересоздаёт RuleSet. Смена только IP Override
+  также пересобирает RuleSet и может завершить существующие соединения.
 - **Порт группы** не возвращается в аллокатор в течение жизни процесса,
   чтобы не передать старые conntrack-перенаправления другой группе; при
   удалении и повторном использовании того же ID сохраняется его прежний порт.
@@ -122,9 +137,9 @@ ipOverride:
 существующую конфигурацию (nil-семантика); пустой список правил выключает
 функцию. Функция выключена по умолчанию.
 
-- `GET /api/v1/relay/status` - `{Running, Active, OK, Failed, Groups[{GroupId, Port, Active, OK, Failed}]}`
-  (суммарные счётчики + состояние и счётчики listener'ов по группам). Ответ
-  пока не содержит отдельного last-error/причины ошибки применения конфигурации.
+- `GET /api/v1/relay/status` - `{Running, Active, OK, Failed, Groups[{GroupId, Port, Active, OK, Failed, ApplyError}]}`.
+  Для настроенной, но неуспешно применённой IP Override-группы `applyError`
+  содержит последнюю причину; relay listener не объявляется готовым.
 - Версия сборки: `constant.Version` из git-тега (`0.8.2-revN-mawg-dev`);
   поддержка IP Override - rev27+.
 
@@ -142,24 +157,24 @@ ipOverride:
 
 ## 7. Тесты
 
-- `src/backend/relay/relay_test.go`: парсинг источников/целей, компиляция
-  правил, TCP proxy, освобождение сессий/лимита, отмена dial при Stop и
-  RemoveGroup, shutdown долгой сессии.
-- `src/backend/rule_set_test.go`: listener готов до применения, отказ при
-  занятом порте.
-- `src/backend/utils/netfilterTools/ipset-to-link_test.go`: canonical CIDR,
-  REDIRECT/INPUT guard-chain, марка и удаление правил (генерация, не live
-  проверка Netfilter).
-- Проверено локально: `go test ./relay -count=20`; `GOOS=linux go build ./...`;
-  Linux cross-build для amd64, arm64, arm, 386, mips/mipsle (softfloat),
-  mips64, riscv64; `go vet` для CI matrix mips/mipsle/arm/arm64.
-- Все 10 Go test packages с тестами были cross-compiled в Linux test binaries
-  и выполнены в WSL; все прошли. Отдельно выполнен пакет
-  `utils/netfilterTools` с tag `testing`, также PASS. Они запускались от root,
-  потому что API-тестам нужно писать `/var/lib/magitrickle`; тестовая папка
-  отсутствовала до запуска и удалена после (проверено read-back).
+- `src/backend/relay/relay_test.go`: отмена dial, ожидание завершения handler,
+  освобождение сессий/лимита и удержание порта до успешного cleanup.
+- `src/backend/rule_set_test.go`: lock-free RouteProvider, неуспешное
+  применение и причина ошибки, eligibility configured-группы для reconcile.
+- `src/backend/utils/netfilterTools/ipset-to-link_test.go` и
+  `ipset-to-link_input_test.go`: правила REDIRECT, provenance marker,
+  INPUT guard, общая `MT_OUTPUT` цепочка и cleanup.
+- Проверено в этой итерации: Linux test binaries пакетов `utils/netfilterTools`,
+  `relay` и backend выполнены в WSL; все PASS. Backend тесты выполнялись от
+  root из-за записи в `/var/lib/magitrickle`; созданное тестом состояние удалено.
+- MAWG UI focused suite: 14 тестов PASS; focused Go override/draft/preview
+  tests PASS.
 - Race detector не проверен: WSL имеет GCC, но Go toolchain отсутствует;
   Windows Go имеет `CGO_ENABLED=0` и не видит GCC.
+- Синтетические unit-тесты подтверждают генерацию правил и фильтрацию,
+  но не реальные kernel hook ordering, conntrack tuple/mark persistence,
+  изоляцию гостевого сегмента или посторонний DNAT. Network namespace и
+  hardware packet tests не выполнялись.
 - Новая интеграция на оборудовании этой версии кода не проверялась.
   Read-only SSH определил доступный `192.168.1.1` как Keenetic/NDM, где
   установлен MagiTrickle `0.8.2-rev26-mawg-dev`; IP Override требует rev27+.
@@ -169,7 +184,9 @@ ipOverride:
 - Race detector не запускался: локальный Go собран с `CGO_ENABLED=0`, Windows
   toolchain не имеет доступного GCC; WSL имеет GCC, но не Go toolchain.
 - Потребление CPU/RAM, fd/goroutine в soak-тесте, пропускная способность и
-  сравнение бинарников/правил до/после отдельно не измерялись.
+  сравнение бинарников/правил до/после отдельно не измерялись. Принудительное
+  убийство процесса до следующего старта оставляет интервал, который требует
+  отдельной проверки на устройстве.
 
 ## 8. Дальний план (не реализовано)
 

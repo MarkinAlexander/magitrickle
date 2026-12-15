@@ -32,8 +32,9 @@ var (
 type App struct {
 	enabled atomic.Bool
 
-	config  models.AppConfig
-	stateMu sync.RWMutex
+	config         models.AppConfig
+	stateMu        sync.RWMutex
+	relayRouteSets atomic.Pointer[[]*RuleSet]
 
 	subscriptionSyncMu sync.Mutex
 
@@ -90,22 +91,40 @@ func (a *App) UserGroups() []app.RuleSet {
 	return list
 }
 
-// ClearGroups отключает все группы и очищает список
-func (a *App) ClearGroups() {
-	a.stateMu.Lock()
-	defer a.stateMu.Unlock()
-	for _, g := range a.userRuleSets {
-		_ = g.Disable()
-	}
-	a.userRuleSets = nil
+// publishRelayRouteSetsLocked publishes a stable user-group slice for the
+// connection path. It must be called while stateMu is held for writing.
+func (a *App) publishRelayRouteSetsLocked() {
+	snapshot := append([]*RuleSet(nil), a.userRuleSets...)
+	a.relayRouteSets.Store(&snapshot)
 }
 
-// AddGroup добавляет новую группу
+// ClearGroups отключает все группы и очищает список
+func (a *App) ClearGroups() {
+	a.nfMu.Lock()
+	defer a.nfMu.Unlock()
+	a.stateMu.Lock()
+	defer a.stateMu.Unlock()
+	groups := a.userRuleSets
+	var failedCleanup []*RuleSet
+	for _, g := range groups {
+		if err := g.Disable(); err != nil {
+			log.Error().Err(err).Str("group", g.DisplayName()).Msg("failed to disable group while clearing")
+			failedCleanup = append(failedCleanup, g)
+		}
+	}
+	a.userRuleSets = failedCleanup
+	a.publishRelayRouteSetsLocked()
+}
+
+// AddGroup добавляет новую группу под сериализатором Netfilter и обновляет
+// состояние relay после изменения списка.
 func (a *App) AddGroup(groupModel *models.Group) error {
+	a.nfMu.Lock()
+	defer a.nfMu.Unlock()
 	a.stateMu.Lock()
 	err := a.addGroupLocked(groupModel)
 	a.stateMu.Unlock()
-	if err != nil && a.enabled.Load() {
+	if a.enabled.Load() {
 		// Enable may have staged an override listener before a later
 		// routing/netfilter step failed; restore the relay snapshot.
 		a.syncRelay()
@@ -208,15 +227,32 @@ func (a *App) replaceUserGroupsNF(newModels []*models.Group) (failures []string)
 	}
 	// снятие ушедших/изменившихся: строго ДО присваивания, чтобы список
 	// и рантайм не разъезжались
+	var disabledOld []*RuleSet
 	for _, g := range oldSets {
 		if _, kept := reuse[g.IDValue()]; kept {
 			continue
 		}
 		if err := g.Disable(); err != nil {
 			failures = append(failures, fmt.Sprintf("%q: %v", g.DisplayName(), err))
+			a.stateMu.Unlock()
+			if a.enabled.Load() {
+				for _, restore := range disabledOld {
+					if err := restore.Enable(); err != nil {
+						log.Error().Err(err).Str("group", restore.DisplayName()).Msg("restore after failed group replacement")
+						continue
+					}
+					if err := restore.Sync(); err != nil {
+						log.Error().Err(err).Str("group", restore.DisplayName()).Msg("sync after failed group replacement")
+					}
+				}
+				a.syncRelay()
+			}
+			return failures
 		}
+		disabledOld = append(disabledOld, g)
 	}
 	a.userRuleSets = next
+	a.publishRelayRouteSetsLocked()
 	a.stateMu.Unlock()
 
 	if a.enabled.Load() {
@@ -238,13 +274,27 @@ func (a *App) replaceUserGroupsNF(newModels []*models.Group) (failures []string)
 		// откат к прежнему списку: как в прежнем PutGroups, батч атомарен
 		log.Error().Msg("replace groups: batch failed, rolling back")
 		a.stateMu.Lock()
+		cleanupFailed := false
 		for _, g := range a.userRuleSets {
 			if _, kept := reuse[g.IDValue()]; kept {
 				continue
 			}
-			_ = g.Disable()
+			if err := g.Disable(); err != nil {
+				failures = append(failures, fmt.Sprintf("%q cleanup failed: %v", g.DisplayName(), err))
+				cleanupFailed = true
+			}
+		}
+		if cleanupFailed {
+			// Keep the RuleSets that still own a live interception/listener;
+			// dropping them would let syncRelay close a listener under REDIRECT.
+			a.stateMu.Unlock()
+			if a.enabled.Load() {
+				a.syncRelay()
+			}
+			return failures
 		}
 		a.userRuleSets = oldSets
+		a.publishRelayRouteSetsLocked()
 		a.stateMu.Unlock()
 		if a.enabled.Load() {
 			for _, g := range oldSets {
@@ -287,8 +337,10 @@ func (a *App) addGroupLocked(groupModel *models.Group) error {
 		return fmt.Errorf("failed to create group: %w", err)
 	}
 	a.userRuleSets = append(a.userRuleSets, grp)
+	a.publishRelayRouteSetsLocked()
 	removeAdded := func() {
 		a.userRuleSets = a.userRuleSets[:len(a.userRuleSets)-1]
+		a.publishRelayRouteSetsLocked()
 	}
 
 	log.Info().
@@ -299,13 +351,17 @@ func (a *App) addGroupLocked(groupModel *models.Group) error {
 	// если приложение уже запущено – включаем группу и выполняем синхронизацию
 	if a.enabled.Load() {
 		if err = grp.Enable(); err != nil {
-			removeAdded()
+			if !grp.Enabled() || grp.ipsetToLink == nil {
+				removeAdded()
+			}
 			return fmt.Errorf("failed to enable group: %w", err)
 		}
 		if err = grp.Sync(); err != nil {
-			_ = grp.Disable()
-			removeAdded()
-			return fmt.Errorf("failed to sync group: %w", err)
+			cleanupErr := grp.Disable()
+			if cleanupErr == nil {
+				removeAdded()
+			}
+			return errors.Join(fmt.Errorf("failed to sync group: %w", err), cleanupErr)
 		}
 	}
 	return nil
@@ -316,6 +372,7 @@ func (a *App) RemoveGroupByIndex(idx int) {
 	a.stateMu.Lock()
 	defer a.stateMu.Unlock()
 	a.userRuleSets = append(a.userRuleSets[:idx], a.userRuleSets[idx+1:]...)
+	a.publishRelayRouteSetsLocked()
 }
 
 // RemoveGroupByID removes a group by ID.
@@ -325,6 +382,7 @@ func (a *App) RemoveGroupByID(id intID.ID) bool {
 	for idx, group := range a.userRuleSets {
 		if group.IDValue() == id {
 			a.userRuleSets = append(a.userRuleSets[:idx], a.userRuleSets[idx+1:]...)
+			a.publishRelayRouteSetsLocked()
 			return true
 		}
 	}
@@ -345,6 +403,8 @@ func (a *App) WithSubscriptions(fn func([]*models.Subscription)) {
 func (a *App) ReplaceSubscriptions(subscriptions []*models.Subscription) error {
 	a.subscriptionSyncMu.Lock()
 	defer a.subscriptionSyncMu.Unlock()
+	a.nfMu.Lock()
+	defer a.nfMu.Unlock()
 
 	a.stateMu.Lock()
 	defer a.stateMu.Unlock()
@@ -365,6 +425,8 @@ func (a *App) ReplaceSubscriptions(subscriptions []*models.Subscription) error {
 func (a *App) AddSubscription(subscription *models.Subscription) error {
 	a.subscriptionSyncMu.Lock()
 	defer a.subscriptionSyncMu.Unlock()
+	a.nfMu.Lock()
+	defer a.nfMu.Unlock()
 
 	a.stateMu.Lock()
 	defer a.stateMu.Unlock()
@@ -389,6 +451,8 @@ func (a *App) AddSubscription(subscription *models.Subscription) error {
 func (a *App) RemoveSubscriptionByID(id intID.ID) (bool, error) {
 	a.subscriptionSyncMu.Lock()
 	defer a.subscriptionSyncMu.Unlock()
+	a.nfMu.Lock()
+	defer a.nfMu.Unlock()
 
 	a.stateMu.Lock()
 	defer a.stateMu.Unlock()

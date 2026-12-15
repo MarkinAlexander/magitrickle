@@ -35,6 +35,7 @@ type Main interface {
 	Config() models.AppConfig
 	UserGroups() []RuleSet
 	ClearGroups()
+	// AddGroup serializes its Netfilter mutation and updates relay state.
 	AddGroup(groupModel *models.Group) error
 	// ReplaceUserGroups - инкрементальная замена списка групп одним
 	// батчем (rev26): неизменившиеся не трогаются, список моделей

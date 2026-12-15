@@ -6,6 +6,7 @@ import (
 
 	"magitrickle/relay"
 	"magitrickle/utils/intID"
+	"magitrickle/utils/netfilterTools"
 
 	"github.com/rs/zerolog/log"
 )
@@ -36,7 +37,11 @@ func (a *App) relayRoute(groupID string) (mark uint32, device string, ok bool) {
 	if err != nil {
 		return 0, "", false
 	}
-	for _, g := range a.ruleSetSnapshot() {
+	sets := a.relayRouteSets.Load()
+	if sets == nil {
+		return 0, "", false
+	}
+	for _, g := range *sets {
 		if g.IDValue() != id {
 			continue
 		}
@@ -85,13 +90,24 @@ func (a *App) prepareRelayGroup(groupID string, rules []relay.CompiledRule) (int
 	return port, nil
 }
 
-func (a *App) removeRelayGroup(groupID string) {
+func (a *App) removeRelayGroup(groupID string, link *netfilterTools.IPSetToLink) error {
+	var cleanup func() error
+	if link != nil {
+		cleanup = link.DeleteOverrideConntrack
+	}
 	if a.relayServer != nil {
-		a.relayServer.RemoveGroup(groupID)
+		if err := a.relayServer.RemoveGroupWithCleanup(groupID, cleanup); err != nil {
+			return err
+		}
+	} else if cleanup != nil {
+		if err := cleanup(); err != nil {
+			return err
+		}
 	}
 	if a.relayResolver != nil {
 		a.relayResolver.SetGroupRules(groupID, nil)
 	}
+	return nil
 }
 
 // syncRelay - перестроить таблицы резолвера и listener'ы групп по
@@ -113,7 +129,9 @@ func (a *App) syncRelay() {
 		gid := m.ID.String()
 		rules := g.compiledOverrideRules()
 		if len(rules) == 0 {
-			log.Error().Str("group", m.Name).Msg("IP Override: compiled rules unavailable, disabling group")
+			err := errors.New("compiled IP Override rules are unavailable")
+			g.recordApplyError(err)
+			log.Error().Err(err).Str("group", m.Name).Msg("IP Override: disabling group")
 			if err := g.Disable(); err != nil {
 				log.Error().Err(err).Str("group", m.Name).Msg("IP Override: failed to disable unready group")
 			}
@@ -124,17 +142,13 @@ func (a *App) syncRelay() {
 		groups[gid] = g
 	}
 
-	// listener'ы: снятые с группы (удалена/выключена/override выключен)
-	// закрываются вместе с соединениями - их fwmark-правила уже удалены,
-	// небезопасно сохранять такие соединения (ТЗ §12); остальные
-	// EnsureGroup идемпотентен, установленные соединения не рвутся
-	for _, gs := range a.relayServer.Snapshot().Groups {
-		if _, ok := active[gs.GroupID]; !ok {
-			a.relayServer.RemoveGroup(gs.GroupID)
-		}
-	}
+	// Listener teardown belongs to RuleSet.Disable: it removes interception,
+	// drains sessions and conntrack, and releases the port as one lifecycle.
 	for gid, port := range active {
 		if err := a.relayServer.EnsureGroup(gid, port); err != nil {
+			if group := groups[gid]; group != nil {
+				group.recordApplyError(fmt.Errorf("start relay listener: %w", err))
+			}
 			log.Error().Err(err).Str("group", gid).Int("port", port).
 				Msg("IP Override: failed to start listener; disabling interception")
 			if group := groups[gid]; group != nil {
@@ -155,7 +169,25 @@ func (a *App) RelayStatus() relay.ServerStatus {
 	if a.relayServer == nil {
 		return relay.ServerStatus{}
 	}
-	return a.relayServer.Snapshot()
+	status := a.relayServer.Snapshot()
+	indexes := make(map[string]int, len(status.Groups))
+	for i, group := range status.Groups {
+		indexes[group.GroupID] = i
+	}
+	for _, group := range a.ruleSetSnapshot() {
+		model := group.Model()
+		if !group.NeedsReconcile() || model == nil || model.IpOverride == nil || !model.IpOverride.Enabled {
+			continue
+		}
+		id := group.IDValue().String()
+		if index, ok := indexes[id]; ok {
+			status.Groups[index].ApplyError = group.LastApplyError()
+			continue
+		}
+		indexes[id] = len(status.Groups)
+		status.Groups = append(status.Groups, relay.GroupStatus{GroupID: id, ApplyError: group.LastApplyError()})
+	}
+	return status
 }
 
 // SyncRelay - публичная точка пересборки relay-состояния для
