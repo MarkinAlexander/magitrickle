@@ -7,6 +7,7 @@ import (
 
 	"magitrickle/api/v1/types"
 	"magitrickle/models"
+	"magitrickle/relay"
 	"magitrickle/utils/intID"
 
 	"github.com/dlclark/regexp2"
@@ -32,6 +33,9 @@ func cloneGroup(src *models.Group) *models.Group {
 	}
 	if src.Sources != nil {
 		out.Sources = append([]string(nil), src.Sources...)
+	}
+	if src.IpOverride != nil {
+		out.IpOverride = cloneOverride(src.IpOverride)
 	}
 	if src.Rules != nil {
 		// по полям, не копией структуры: Rule несёт sync.Once компиляции
@@ -94,6 +98,16 @@ func GroupFromReq(req types.GroupReq, existing *models.Group) (*models.Group, er
 		}
 		group.Sources = append(group.Sources, src)
 	}
+	// IP Override (§14.1): отсутствие поля = сохранить существующую
+	// конфигурацию (PUT старого клиента не очищает подмену); присутствие
+	// = полная замена подобъекта с валидацией канонической таблицы
+	if req.IpOverride != nil {
+		override, err := overrideFromReq(*req.IpOverride)
+		if err != nil {
+			return nil, err
+		}
+		group.IpOverride = override
+	}
 
 	if req.Rules != nil {
 		newRules := make([]*models.Rule, len(*req.Rules))
@@ -139,6 +153,61 @@ func RespFromGroups(groups []*models.Group, withRules bool) types.GroupsRes {
 	return types.GroupsRes{Groups: &groupResList}
 }
 
+// cloneOverride - глубокая копия настроек IP Override (срез правил
+// копируется, чтобы мутации запроса не задевали живую модель).
+func cloneOverride(src *models.OverrideSettings) *models.OverrideSettings {
+	if src == nil {
+		return nil
+	}
+	out := &models.OverrideSettings{Enabled: src.Enabled}
+	if src.Rules != nil {
+		out.Rules = make([]models.OverrideRule, 0, len(src.Rules))
+		for _, r := range src.Rules {
+			rule := models.OverrideRule{On: r.On, Target: r.Target}
+			if r.Sources != nil {
+				rule.Sources = append([]string(nil), r.Sources...)
+			}
+			out.Rules = append(out.Rules, rule)
+		}
+	}
+	return out
+}
+
+// overrideFromReq - каноническая конфигурация IP Override из запроса:
+// валидация источников и целей тем же парсером, что и исполнительная
+// часть (relay.ParseSource/ParseTarget, ТЗ §14.2) - некорректная
+// таблица не применяется частично.
+func overrideFromReq(req types.IpOverrideReq) (*models.OverrideSettings, error) {
+	out := &models.OverrideSettings{}
+	if req.Enabled != nil {
+		out.Enabled = *req.Enabled
+	}
+	if req.Rules == nil {
+		return out, nil
+	}
+	out.Rules = make([]models.OverrideRule, 0, len(*req.Rules))
+	for i, ruleReq := range *req.Rules {
+		if len(ruleReq.Sources) == 0 {
+			return nil, fmt.Errorf("ipOverride: правило %d: нет исходных адресов", i+1)
+		}
+		for _, s := range ruleReq.Sources {
+			if _, err := relay.ParseSource(s); err != nil {
+				return nil, fmt.Errorf("ipOverride: правило %d: %w", i+1, err)
+			}
+		}
+		if _, err := relay.ParseTarget(ruleReq.Target); err != nil {
+			return nil, fmt.Errorf("ipOverride: правило %d: %w", i+1, err)
+		}
+		rule := models.OverrideRule{On: ruleReq.On, Target: strings.TrimSpace(ruleReq.Target)}
+		rule.Sources = make([]string, 0, len(ruleReq.Sources))
+		for _, s := range ruleReq.Sources {
+			rule.Sources = append(rule.Sources, strings.TrimSpace(s))
+		}
+		out.Rules = append(out.Rules, rule)
+	}
+	return out, nil
+}
+
 func RespFromGroup(group *models.Group, withRules bool) types.GroupRes {
 	groupRes := types.GroupRes{
 		ID:        group.ID,
@@ -148,6 +217,17 @@ func RespFromGroup(group *models.Group, withRules bool) types.GroupRes {
 		Enable:    group.Enable,
 		Sources:   group.Sources,
 		LocalOnly: group.LocalOnly,
+	}
+	if group.IpOverride != nil {
+		res := types.IpOverrideRes{Enabled: group.IpOverride.Enabled}
+		for _, r := range group.IpOverride.Rules {
+			res.Rules = append(res.Rules, types.OverrideRuleRes{
+				On:      r.On,
+				Sources: r.Sources,
+				Target:  r.Target,
+			})
+		}
+		groupRes.IpOverride = &res
 	}
 	if withRules {
 		groupRes.RulesRes = RespFromRules(group.Rules)

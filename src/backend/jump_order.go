@@ -80,6 +80,21 @@ func (a *App) snapshotJumpChains() []string {
 	return chains
 }
 
+func (a *App) snapshotJumpChainsFor(parent string) []string {
+	chains := make([]string, 0, len(a.userRuleSets)+len(a.subscriptionRuleSets))
+	for _, g := range a.ruleSetSnapshot() {
+		chains = append(chains, a.nfHelper.ChainPrefix+g.RuntimeKey())
+	}
+	return chains
+}
+
+func (a *App) jumpParentName(parent string) string {
+	if parent == "OUTPUT" {
+		return a.nfHelper.ChainPrefix + "OUTPUT"
+	}
+	return parent
+}
+
 // groupJumpOrderDriftedLive: live-последовательность наших джампов (чужие
 // правила и цепочки несуществующих групп отброшены) отличается от порядка
 // конфига хотя бы в одной родительской цепочке одного из семейств.
@@ -89,10 +104,9 @@ func (a *App) groupJumpOrderDriftedLive(live4 map[string]map[string][]iptables.R
 	if a.nfHelper == nil || a.nfHelper.IPTables4 == nil {
 		return false
 	}
-	ours := a.snapshotJumpChains()
 	for _, parent := range jumpOrderParents {
 		expected := a.expectedJumpChains(parent)
-		if !jumpOrderMatches(live4["mangle"][parent], expected, ours) {
+		if !jumpOrderMatches(live4["mangle"][a.jumpParentName(parent)], expected, a.snapshotJumpChainsFor(parent)) {
 			return true
 		}
 	}
@@ -105,7 +119,7 @@ func (a *App) groupJumpOrderDriftedLive(live4 map[string]map[string][]iptables.R
 	}
 	for _, parent := range jumpOrderParents {
 		expected := a.expectedJumpChains(parent)
-		if !jumpOrderMatches(live6["mangle"][parent], expected, ours) {
+		if !jumpOrderMatches(live6["mangle"][a.jumpParentName(parent)], expected, a.snapshotJumpChainsFor(parent)) {
 			return true
 		}
 	}
@@ -117,9 +131,6 @@ func (a *App) groupJumpOrderDriftedLive(live4 map[string]map[string][]iptables.R
 // тоже дрейф: хвост выключенной группы не должен жить в builtin-цепочке
 // до случайного повода (тест «missing jump must be drift», rev26).
 func jumpOrderMatches(live []iptables.Rule, expected, ours []string) bool {
-	if len(expected) == 0 {
-		return true
-	}
 	want := make(map[string]bool, len(expected))
 	for _, ch := range expected {
 		want[ch] = true
@@ -127,6 +138,14 @@ func jumpOrderMatches(live []iptables.Rule, expected, ours []string) bool {
 	known := make(map[string]bool, len(ours))
 	for _, ch := range ours {
 		known[ch] = true
+	}
+	if len(expected) == 0 {
+		for _, rule := range live {
+			if target, ok := jumpTarget(rule); ok && known[target] {
+				return false
+			}
+		}
+		return true
 	}
 	idx := 0
 	for _, rule := range live {
@@ -166,27 +185,53 @@ func (a *App) reorderGroupJumps() {
 			continue
 		}
 		for _, parent := range jumpOrderParents {
-			var failed bool
-			for _, ch := range a.snapshotJumpChains() {
-				if err := ipt.Delete("mangle", parent, "-j", ch); err != nil {
-					failed = true
-					break
+			parentChain := a.jumpParentName(parent)
+			ours := a.snapshotJumpChainsFor(parent)
+			if parent == "OUTPUT" {
+				if err := ipt.RegisterChainPatch("mangle", parentChain); err != nil {
+					log.Warn().Err(err).Msg("jump order: shared OUTPUT chain registration failed")
+					continue
 				}
 			}
-			if !failed {
-				if err := ipt.Commit(); err != nil {
-					log.Warn().Err(err).Str("parent", parent).Msg("jump order: remove commit failed")
-					failed = true
-				}
-			}
-			if failed {
-				// модель в промежуточном состоянии (Delete-желания):
-				// следующий Commit их довыкинет, порядок доберём тиком
+			live, err := ipt.GetCurrentRules()
+			if err != nil {
+				log.Warn().Err(err).Str("parent", parent).Msg("jump order: snapshot failed")
 				continue
 			}
-			for _, ch := range a.expectedJumpChains(parent) {
-				if err := ipt.Append("mangle", parent, "-j", ch); err != nil {
-					failed = true
+			known := make(map[string]bool, len(ours))
+			for _, chain := range ours {
+				known[chain] = true
+			}
+			for _, rule := range live["mangle"][parentChain] {
+				if target, ok := jumpTarget(rule); ok && known[target] {
+					if err := ipt.Delete("mangle", parentChain, rule.Args()...); err != nil {
+						log.Warn().Err(err).Str("parent", parent).Msg("jump order: remove rule failed")
+						continue
+					}
+				}
+			}
+			if parent == "OUTPUT" {
+				found := false
+				for _, rule := range live["mangle"]["OUTPUT"] {
+					if len(rule) == 2 && string(rule[0]) == "-j" && string(rule[1]) == parentChain {
+						found = true
+						break
+					}
+				}
+				if !found {
+					if err := ipt.Insert("mangle", "OUTPUT", 1, "-j", parentChain); err != nil {
+						log.Warn().Err(err).Msg("jump order: shared OUTPUT jump insertion failed")
+						continue
+					}
+				}
+			}
+			if err := ipt.Commit(); err != nil {
+				log.Warn().Err(err).Str("parent", parent).Msg("jump order: remove commit failed")
+				continue
+			}
+			for _, chain := range a.expectedJumpChains(parent) {
+				if err := ipt.Append("mangle", parentChain, "-j", chain); err != nil {
+					log.Warn().Err(err).Str("parent", parent).Msg("jump order: restore rule failed")
 					break
 				}
 			}

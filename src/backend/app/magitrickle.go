@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"magitrickle/models"
+	"magitrickle/relay"
 	"magitrickle/utils/dnsMITMProxy"
 	"magitrickle/utils/intID"
 	"magitrickle/utils/netfilterTools"
@@ -34,6 +35,7 @@ type Main interface {
 	Config() models.AppConfig
 	UserGroups() []RuleSet
 	ClearGroups()
+	// AddGroup serializes its Netfilter mutation and updates relay state.
 	AddGroup(groupModel *models.Group) error
 	// ReplaceUserGroups - инкрементальная замена списка групп одним
 	// батчем (rev26): неизменившиеся не трогаются, список моделей
@@ -88,6 +90,12 @@ type Main interface {
 	// порядка конфига (приоритет групп: первый совпавший выигрывает, rev25);
 	// без дрейфа - no-op.
 	EnforceGroupJumpOrder()
+	// SyncRelay - пересобрать listener'ы и таблицы резолвера Native
+	// Relay по текущему списку групп (после одиночных изменений групп
+	// вне bulk-PUT). Под nfMu.
+	SyncRelay()
+	// RelayStatus - снимок состояния Native Relay для API (ТЗ §22).
+	RelayStatus() relay.ServerStatus
 	Start(ctx context.Context) (err error)
 }
 

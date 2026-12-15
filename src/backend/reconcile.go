@@ -18,6 +18,7 @@ package magitrickle
 //     прерванного SIGHUP/PUT-цикла.
 
 import (
+	"fmt"
 	"time"
 
 	"magitrickle/utils/iptables"
@@ -30,7 +31,6 @@ const reconcileInterval = 30 * time.Second
 var groupHookPoints = []struct{ table, chain string }{
 	{"filter", "FORWARD"},
 	{"mangle", "PREROUTING"},
-	{"mangle", "OUTPUT"},
 	{"nat", "POSTROUTING"},
 }
 
@@ -58,7 +58,26 @@ func (a *App) reconcileOnce() {
 
 	// (2) живая верификация точек подключения по каждой включённой группе
 	for _, g := range a.ruleSetSnapshot() {
-		if !g.Enabled() || !g.ConfiguredEnabled() {
+		if !g.ConfiguredEnabled() {
+			continue
+		}
+		if g.NeedsReconcile() {
+			log.Warn().Str("group", g.DisplayName()).Str("last_apply_error", g.LastApplyError()).
+				Msg("reconcile: retrying configured group after failed apply")
+			if err := g.Disable(); err != nil {
+				log.Error().Err(err).Str("group", g.DisplayName()).Msg("reconcile: cleanup before retry failed")
+				continue
+			}
+			if err := g.Enable(); err != nil {
+				log.Error().Err(err).Str("group", g.DisplayName()).Msg("reconcile: retry enable failed")
+				continue
+			}
+			if err := g.Sync(); err != nil {
+				log.Error().Err(err).Str("group", g.DisplayName()).Msg("reconcile: retry sync failed")
+			}
+			continue
+		}
+		if !g.Enabled() {
 			continue
 		}
 		if a.groupHooksPresentLive(g, live4, live4ok) {
@@ -84,6 +103,11 @@ func (a *App) reconcileOnce() {
 	// (3) порядок джампов = приоритет групп (rev25): ре-инабл выше мог
 	// увести джамп в конец; чиним и прочий дрейф (no-op без расхождения)
 	a.enforceGroupJumpOrderNF(live4, live4ok)
+
+	// (4) relay: listener'ы и таблицы резолвера по текущему списку
+	// групп (идемпотентно; покрывает восстановление после ре-инабла
+	// группы и после ручных правок конфига)
+	a.syncRelay()
 }
 
 // liveRulesSnapshot читает live-iptables один раз (nil IPT - nil, false).
@@ -99,13 +123,9 @@ func (a *App) liveRulesSnapshot(ipt *iptables.IPTables) (map[string]map[string][
 	return live, true
 }
 
-// groupHooksPresentLive проверяет ЖИВОЕ (не модельное) состояние по
-// общему снапшоту тика: 4 прыжка -j/-g MT_<id> в builtin-цепочках +
-// существование самой цепочки (тела) в filter/mangle/nat. У localOnly-
-// группы OUTPUT-прыжка нет по дизайну - без пропуска точка считалась бы
-// пропажей каждые 30с (вечный disable/enable). Отсутствие снапшота
-// (нет IPT / сбой чтения) не наказывает группу (true), чтобы не
-// пересобирать всё при разовом сбое iptables-save.
+// groupHooksPresentLive checks the live chains and the shared OUTPUT
+// classifier. localOnly groups have no group jump there, but an active
+// override still needs its relay-mark bypass rule.
 func (a *App) groupHooksPresentLive(g *RuleSet, live map[string]map[string][]iptables.Rule, ok bool) bool {
 	if a.nfHelper == nil || a.nfHelper.IPTables4 == nil {
 		return true
@@ -116,16 +136,39 @@ func (a *App) groupHooksPresentLive(g *RuleSet, live map[string]map[string][]ipt
 	runtimeKey := g.RuntimeKey()
 	chainName := a.nfHelper.ChainPrefix + runtimeKey
 	for _, hp := range groupHookPoints {
-		if g.localOnly() && hp.table == "mangle" && hp.chain == "OUTPUT" {
-			continue
-		}
 		if !tableHasJump(live[hp.table], hp.chain, chainName) {
 			return false
 		}
 	}
+	if !g.localOnly() || g.OverrideActive() {
+		outputChain := a.nfHelper.ChainPrefix + "OUTPUT"
+		if !tableHasJump(live["mangle"], "OUTPUT", outputChain) {
+			return false
+		}
+		if !g.localOnly() && !tableHasJump(live["mangle"], outputChain, chainName) {
+			return false
+		}
+		if g.OverrideActive() {
+			if g.ipsetToLink == nil {
+				return false
+			}
+			mark, _, ok := g.ipsetToLink.RelayRoute()
+			if !ok || !tableHasExactRule(live["mangle"], outputChain, "-m", "mark", "--mark", fmt.Sprint(mark), "-j", "RETURN") {
+				return false
+			}
+		}
+	}
 	for _, t := range []string{"filter", "mangle", "nat"} {
-		// ключ существует даже для пустой цепочки (парсер ":"-строк)
 		if _, exists := live[t][chainName]; !exists {
+			return false
+		}
+	}
+	if g.OverrideActive() && a.nfHelper.IPTables4 != nil {
+		ovrChain := chainName + "_ovr"
+		if !tableHasJump(live["nat"], "PREROUTING", ovrChain) {
+			return false
+		}
+		if _, exists := live["nat"][ovrChain]; !exists {
 			return false
 		}
 	}
@@ -139,6 +182,25 @@ func tableHasJump(table map[string][]iptables.Rule, builtinChain, target string)
 			if (string(rule[i]) == "-j" || string(rule[i]) == "-g") && string(rule[i+1]) == target {
 				return true
 			}
+		}
+	}
+	return false
+}
+
+func tableHasExactRule(table map[string][]iptables.Rule, chain string, expected ...string) bool {
+	for _, rule := range table[chain] {
+		if len(rule) != len(expected) {
+			continue
+		}
+		match := true
+		for i, token := range expected {
+			if string(rule[i]) != token {
+				match = false
+				break
+			}
+		}
+		if match {
+			return true
 		}
 	}
 	return false
