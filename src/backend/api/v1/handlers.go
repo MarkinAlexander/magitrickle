@@ -184,9 +184,8 @@ func (h *Handler) PutGroups(w http.ResponseWriter, r *http.Request) {
 			fmt.Sprintf("failed to enable %d group(s): %s", len(failures), strings.Join(failures, "; ")))
 		return
 	}
-	if err := h.app.NFApply(func() error {
-		return h.app.SyncSubscriptionRuleSets()
-	}); err != nil {
+	// SyncSubscriptionRuleSets acquires nfMu itself.
+	if err := h.app.SyncSubscriptionRuleSets(); err != nil {
 		log.Error().Err(err).Msg("subscription sync failed after group replace")
 		utils.WriteError(w, http.StatusInternalServerError, err.Error())
 		return
