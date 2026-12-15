@@ -280,7 +280,20 @@ func TestMarkAllocatorIgnoresLowerPriorityRules(t *testing.T) {
 	}
 }
 
-func TestMarkRulePrioritiesUseKernelDefaultInsertionOrder(t *testing.T) {
+func TestMarkAllocatorReservesFwmarkBeforeMainTable(t *testing.T) {
+	rules := []netlink.Rule{
+		{Family: nl.FAMILY_V4, Priority: 0, Table: 255},
+		{Family: nl.FAMILY_V4, Priority: 76, Mark: 0x7538, Table: 30008},
+		{Family: nl.FAMILY_V4, Priority: 32766, Table: 254},
+		{Family: nl.FAMILY_V4, Priority: 32767, Table: 253},
+	}
+	mark, err := findFreeMark(0x7538, rules, markRulePriorities(rules), nil)
+	if err != nil || mark != 0x7539 {
+		t.Fatalf("active rule before main must reserve 0x7538: got %#x, err=%v", mark, err)
+	}
+}
+
+func TestMarkRulePrioritiesUseMainTableBoundary(t *testing.T) {
 	if got := netlink.NewRule().Priority; got != -1 {
 		t.Fatalf("NewRule priority = %d, want unset (-1)", got)
 	}
@@ -307,11 +320,11 @@ func TestMarkRulePrioritiesKeepFamiliesAndDuplicatePreferencesSeparate(t *testin
 		{Family: nl.FAMILY_V6, Priority: 200, Mark: 2001},
 	}
 	priorities := markRulePriorities(rules)
-	if got := priorities[nl.FAMILY_V4]; got != 99 {
-		t.Fatalf("IPv4 default priority = %d, want 99", got)
+	if got := priorities[nl.FAMILY_V4]; got != 100 {
+		t.Fatalf("IPv4 active priority limit = %d, want 100", got)
 	}
-	if got := priorities[nl.FAMILY_V6]; got != 199 {
-		t.Fatalf("IPv6 default priority = %d, want 199", got)
+	if got := priorities[nl.FAMILY_V6]; got != 200 {
+		t.Fatalf("IPv6 active priority limit = %d, want 200", got)
 	}
 }
 

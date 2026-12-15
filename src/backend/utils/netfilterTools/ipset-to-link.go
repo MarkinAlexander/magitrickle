@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
-	"sort"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -804,7 +803,7 @@ func (r *IPSetToLink) getUnusedMarkAndTable() (idx uint32, err error) {
 	return idx, nil
 }
 
-// markRulePriorities mirrors the kernel's default preference for rules without FRA_PRIORITY.
+// markRulePriorities treats fwmark rules before the main-table lookup as active.
 func markRulePriorities(rules []netlink.Rule) map[int]int {
 	byFamily := make(map[int][]netlink.Rule)
 	for _, rule := range rules {
@@ -812,12 +811,17 @@ func markRulePriorities(rules []netlink.Rule) map[int]int {
 	}
 	priorities := make(map[int]int, len(byFamily))
 	for family, familyRules := range byFamily {
-		sort.SliceStable(familyRules, func(i, j int) bool {
-			return familyRules[i].Priority < familyRules[j].Priority
-		})
-		priority := 0
-		if len(familyRules) > 1 && familyRules[1].Priority > 0 {
-			priority = familyRules[1].Priority - 1
+		priority, mainPriority := -1, -1
+		for _, rule := range familyRules {
+			if rule.Priority > priority {
+				priority = rule.Priority
+			}
+			if rule.Table == 254 && rule.Priority >= 0 && (mainPriority < 0 || rule.Priority < mainPriority) {
+				mainPriority = rule.Priority
+			}
+		}
+		if mainPriority >= 0 {
+			priority = mainPriority - 1
 		}
 		priorities[family] = priority
 	}
