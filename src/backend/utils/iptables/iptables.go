@@ -7,7 +7,6 @@ import (
 	"regexp"
 	"slices"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 
@@ -414,36 +413,41 @@ func (ipt *IPTables) Commit() (err error) {
 	}
 	lastStream = data
 	restoreErr := ipt.executable.Restore(data)
-	// Гонка окна Save->Restore (живой кейс owrt 16.12.2026: 500 на bulk-PUT
-	// групп): параллельный писатель (каскадные OUTPUT-хуки mawg, ndm
-	// Кинетика) снимает правило ПОСЛЕ снимка, но ДО рестора - -D бьёт мимо
-	// и валит весь поток. Пожелания идемпотентны: пересобираем поток на
-	// свежем снимке (delete отсутствующего скипается) и повторяем раз.
-	if restoreErr != nil && isStaleRuleDelete(restoreErr) {
-		log.Warn().Err(restoreErr).Msg("iptables commit: rule vanished between save and restore, rebuilding on fresh snapshot")
+	// Отказ рестора - пересборка на свежем снимке и повтор раз. Пожелания
+	// идемпотентны, скип выполненного происходит сам. Два живых источника
+	// расхождения (owrt 16-17.12.2026, 500 на PUT групп): гонка окна
+	// Save->Restore (параллельный писатель - каскадные OUTPUT-хуки mawg,
+	// ndm Кинетика - снимает правило ПОСЛЕ снимка) и ЧАСТИЧНОЕ применение
+	// общего потока: таблицы в одном вызове идут последовательно, откат
+	// только хвоста - filter применяется, mangle падает, и повтор тех же
+	// байтов бьётся об уже несуществующие цепочки.
+	if restoreErr != nil {
+		log.Warn().Err(restoreErr).Msg("iptables commit: restore failed, rebuilding on fresh snapshot")
 		if data2, starts2, berr := build(); berr == nil {
 			data, tableStarts, lastStream = data2, starts2, data2
 			restoreErr = ipt.executable.Restore(data)
 		}
 	}
 	// Толерантный проход (живой кейс owrt 17.12.2026, вечный откат
-	// транзакта reconcile): -D правила, которого нет, и -X цепочки,
-	// которая ещё занята, вырезаются из потока с повтором рестора -
-	// остальное должно примениться, ядовитая строка дождётся следующего
-	// тика. Вырезается только заведомо переживоемое (-D/-X), синтаксис
-	// и отсутствие цепочки под -A остаются ошибкой.
+	// транзакта reconcile и teardown при рестарте демона): -D правила,
+	// которого нет, -X цепочки, которая ещё занята, и операции по уже
+	// несуществующей цепочке ("Chain 'x' does not exist" - следствие
+	// частичного применения) вырезаются из потока с повтором рестора -
+	// остальное должно примениться, ядовитые строки дождутся следующего
+	// тика. Вырезается только заведомо переживоемое (-D/-F/-X),
+	// синтаксис и отсутствие цепочки под -A остаются ошибкой.
 	for range 8 {
 		if restoreErr == nil {
 			break
 		}
-		drop := benignDropLines(restoreErr, data)
-		if len(drop) == 0 {
+		stripped, dropped := stripBenign(restoreErr, data)
+		if dropped == 0 {
 			break
 		}
-		data = removeStreamLines(data, drop)
+		data = stripped
 		tableStarts = scanTableRanges(data)
 		lastStream = data
-		log.Warn().Err(restoreErr).Int("dropped_lines", len(drop)).
+		log.Warn().Err(restoreErr).Int("dropped_lines", dropped).
 			Msg("iptables commit: dropped benign delete lines, retrying without them")
 		restoreErr = ipt.executable.Restore(data)
 	}
@@ -468,9 +472,9 @@ func (ipt *IPTables) Commit() (err error) {
 			if err := ipt.executable.Restore(table); err != nil {
 				// и внутри одной таблицы ядовитая строка не должна
 				// хоронить остальные
-				if drop := benignDropLines(err, table); len(drop) > 0 {
-					table = removeStreamLines(table, drop)
-					log.Warn().Err(err).Str("table", string(tr.name)).Int("dropped_lines", len(drop)).
+				if stripped, dropped := stripBenign(err, table); dropped > 0 {
+					table = stripped
+					log.Warn().Err(err).Str("table", string(tr.name)).Int("dropped_lines", dropped).
 						Msg("iptables commit: table stream dropped benign delete lines")
 					err = ipt.executable.Restore(table)
 				}
@@ -489,11 +493,77 @@ func (ipt *IPTables) Commit() (err error) {
 	return nil
 }
 
-// isStaleRuleDelete - отказ рестора из-за -D правила, которого уже нет:
-// снимок live устарел в окне между Save и Restore.
-func isStaleRuleDelete(err error) bool {
-	return err != nil && strings.Contains(err.Error(), "RULE_DELETE failed") &&
-		strings.Contains(err.Error(), "No such file or directory")
+// stripBenign - вырезает из потока строки, чей отказ переживаем:
+//  1. -D/-X с benign-причиной по номеру строки (форматы nf_tables
+//     "line N: OP failed (...)" и legacy "line N failed: Bad rule"):
+//     правило уже снято (желание удовлетворено) или цепочка занята
+//     (дождётся следующего тика);
+//  2. строки -D/-F/-X, задевающие цепочку из "Chain 'x' does not exist"
+//     (exit 2): номер строки в этом формате указывает на COMMIT, а не на
+//     виновника, поэтому вырезаем всё delete-фильтрованное по имени.
+//
+// Возвращает поток без ядовитых строк и их число.
+func stripBenign(err error, data []byte) ([]byte, int) {
+	text := err.Error()
+	drop := benignDropLines(err, data)
+	out := data
+	if len(drop) > 0 {
+		out = removeStreamLines(out, drop)
+	}
+	dropped := len(drop)
+	if names := missingChains(text); len(names) > 0 {
+		var n int
+		out, n = dropDeleteLinesReferencing(out, names)
+		dropped += n
+	}
+	return out, dropped
+}
+
+// missingChains - имена цепочек из ошибки "Chain 'x' does not exist".
+func missingChains(text string) map[string]bool {
+	var out map[string]bool
+	for _, m := range chainMissingRe.FindAllStringSubmatch(text, -1) {
+		if out == nil {
+			out = make(map[string]bool)
+		}
+		out[m[1]] = true
+	}
+	return out
+}
+
+// dropDeleteLinesReferencing - убрать -D/-F/-X, задевающие цепочки
+// (полем цепочки или целью прыжка): их уже нельзя выполнить.
+func dropDeleteLinesReferencing(data []byte, chains map[string]bool) ([]byte, int) {
+	var out bytes.Buffer
+	dropped := 0
+	lines := bytes.Split(data, []byte("\n"))
+	for i, line := range lines {
+		if i == len(lines)-1 && len(line) == 0 {
+			break // хвостовой разрыв строки
+		}
+		if isDeleteFlavoredLine(line) {
+			ref := false
+			for _, f := range splitFields(line) {
+				if chains[string(f)] {
+					ref = true
+					break
+				}
+			}
+			if ref {
+				dropped++
+				continue
+			}
+		}
+		out.Write(line)
+		out.WriteByte('\n')
+	}
+	return out.Bytes(), dropped
+}
+
+func isDeleteFlavoredLine(line []byte) bool {
+	return bytes.HasPrefix(line, []byte("-D ")) ||
+		bytes.HasPrefix(line, []byte("-F ")) ||
+		bytes.HasPrefix(line, []byte("-X "))
 }
 
 // chainDeleteSweep - команды -D, снимающие живые прыжки на умирающие
@@ -558,6 +628,7 @@ func ruleJumpsToChain(rule Rule, targets map[string]bool) bool {
 // matching rule exist in that chain?)".
 var nftFailRe = regexp.MustCompile(`line (\d+): (RULE_DELETE|CHAIN_DEL) failed \(([^)]+)\)`)
 var legacyFailRe = regexp.MustCompile(`line (\d+) failed: Bad rule`)
+var chainMissingRe = regexp.MustCompile(`Chain '([^']+)' does not exist`)
 
 // benignDropLines - номера (1-based) строк потока, чей отказ можно
 // пережить вырезанием: -D уже отсутствующего правила (желание

@@ -658,9 +658,10 @@ func TestCommitPerTableFallback(t *testing.T) {
 	if err := ipt.Commit(); err != nil {
 		t.Fatalf("фолбэк должен спасать таблицы по одной: %v", err)
 	}
-	// вызов 1 - общий поток (отказ), 2 и 3 - filter и nat по отдельности
-	if len(rec.calls) != 3 {
-		t.Fatalf("restore вызовов: %d, ждём 3 (общий + 2 таблицы)", len(rec.calls))
+	// вызов 1 - общий поток (отказ), 2 - пересборка на свежем снимке
+	// (отказ), 3 и 4 - filter и nat по отдельности
+	if len(rec.calls) != 4 {
+		t.Fatalf("restore вызовов: %d, ждём 4 (общий + пересборка + 2 таблицы)", len(rec.calls))
 	}
 	if countCommits(rec.calls[0]) != 2 {
 		t.Fatalf("первый вызов должен нести обе таблицы: %q", rec.calls[0])
@@ -959,19 +960,17 @@ func TestCommitStripsBenignDeleteLine(t *testing.T) {
 	}
 }
 
-// busyOnceFake: первый -X всегда занят (на цепочку ещё прыгают).
-type busyOnceFake struct {
+// busyAlwaysFake: -X MT_dead занят всегда (на цепочку прыгают) - не
+// помогает ни пересборка на свежем снимке, ни повтор тех же строк,
+// спасти может только вырезание -X.
+type busyAlwaysFake struct {
 	*FakeIPTables
-	failed bool
 }
 
-func (b *busyOnceFake) Restore(data []byte) error {
-	if !b.failed {
-		if idx := bytes.Index(data, []byte("\n-X ")); idx >= 0 {
-			lineNo := bytes.Count(data[:idx+1], []byte("\n")) + 1
-			b.failed = true
-			return fmt.Errorf("iptables-restore failed: exit status 4: iptables-restore v1.8.10 (nf_tables): \nline %d: CHAIN_DEL failed (Resource busy): chain MT_dead\n", lineNo)
-		}
+func (b *busyAlwaysFake) Restore(data []byte) error {
+	if idx := bytes.Index(data, []byte("\n-X MT_dead")); idx >= 0 {
+		lineNo := bytes.Count(data[:idx+1], []byte("\n")) + 1
+		return fmt.Errorf("iptables-restore failed: exit status 4: iptables-restore v1.8.10 (nf_tables): \nline %d: CHAIN_DEL failed (Resource busy): chain MT_dead\n", lineNo)
 	}
 	return b.FakeIPTables.Restore(data)
 }
@@ -979,7 +978,7 @@ func (b *busyOnceFake) Restore(data []byte) error {
 // Занятая цепочка откладывается на следующий тик (-X вырезается), но
 // прыжки на неё снимаются этим же транзактом.
 func TestCommitDefersBusyChainDelete(t *testing.T) {
-	fake := &busyOnceFake{FakeIPTables: NewFakeIPTables(ProtocolIPv4)}
+	fake := &busyAlwaysFake{FakeIPTables: NewFakeIPTables(ProtocolIPv4)}
 	fake.SetInitialRules("mangle", "OUTPUT", [][]string{{"-j", "MT_dead"}})
 	fake.SetInitialRules("mangle", "MT_dead", [][]string{{"-j", "ACCEPT"}})
 	ipt := NewIPTables(fake)
@@ -994,5 +993,61 @@ func TestCommitDefersBusyChainDelete(t *testing.T) {
 	}
 	if len(fake.GetRules("mangle", "OUTPUT")) != 0 {
 		t.Fatalf("прыжок должен быть снят: %v", fake.GetRules("mangle", "OUTPUT"))
+	}
+}
+
+// chainGoneFake: цепочка есть в снапшоте (желания её сносят), но restore
+// отвечает "Chain does not exist" - как после частичного применения
+// общего потока или гонки с параллельным писателем (живой кейс owrt
+// 17.12.2026: teardown при рестарте демона валился об exit-2).
+type chainGoneFake struct {
+	*FakeIPTables
+}
+
+func (c *chainGoneFake) Restore(data []byte) error {
+	for _, line := range bytes.Split(data, []byte("\n")) {
+		if bytes.HasPrefix(line, []byte("-F MT_relay")) || bytes.HasPrefix(line, []byte("-X MT_relay")) {
+			return fmt.Errorf("iptables-restore v1.8.10 (nf_tables): Chain 'MT_relay' does not exist\nError occurred at line: 4\nTry `iptables-restore -h'\n")
+		}
+	}
+	return c.FakeIPTables.Restore(data)
+}
+
+// Строки по несуществующей цепочке вырезаются, транзакт не валится;
+// соседние желания применяются.
+func TestCommitStripsMissingChainLines(t *testing.T) {
+	fake := &chainGoneFake{FakeIPTables: NewFakeIPTables(ProtocolIPv4)}
+	fake.SetInitialRules("filter", "INPUT", [][]string{{"-j", "MT_relay"}})
+	fake.SetInitialRules("filter", "MT_relay", [][]string{{"-p", "tcp", "--dport", "9050", "-j", "ACCEPT"}})
+	fake.SetInitialRules("filter", "MT_keep", [][]string{{"-j", "DROP"}})
+	ipt := NewIPTables(fake)
+	if err := ipt.RegisterChainDelete("filter", "MT_relay"); err != nil {
+		t.Fatal(err)
+	}
+	if err := ipt.RegisterChainOverride("filter", "MT_keep"); err != nil {
+		t.Fatal(err)
+	}
+	if err := ipt.Append("filter", "MT_keep", "-j", "ACCEPT"); err != nil {
+		t.Fatal(err)
+	}
+	if err := ipt.Commit(); err != nil {
+		t.Fatalf("несуществующая цепочка не должна хоронить транзакт: %v", err)
+	}
+	if got := fake.GetRules("filter", "MT_keep"); len(got) != 1 || got[0][1] != "ACCEPT" {
+		t.Fatalf("соседняя цепочка должна примениться: %v", got)
+	}
+}
+
+// Вырезание -D/-F/-X по имени отсутствующей цепочки: номер строки в
+// ошибке exit-2 указывает на COMMIT, чистим по токенам.
+func TestDropDeleteLinesReferencing(t *testing.T) {
+	data := []byte("*filter\n-D INPUT -j MT_relay\n-F MT_relay\n-X MT_relay\n-A MT_keep -j ACCEPT\nCOMMIT\n")
+	out, dropped := dropDeleteLinesReferencing(data, map[string]bool{"MT_relay": true})
+	if dropped != 3 {
+		t.Fatalf("вырезано %d, ждём 3 (D/F/X по MT_relay)", dropped)
+	}
+	want := "*filter\n-A MT_keep -j ACCEPT\nCOMMIT\n"
+	if string(out) != want {
+		t.Fatalf("поток: %q, ждём %q", out, want)
 	}
 }
