@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -216,8 +217,8 @@ func (ipt *IPTables) Commit() (err error) {
 	ipt.sync.RLock()
 	defer ipt.sync.RUnlock()
 
-	buf := new(bytes.Buffer)
 	start := time.Now()
+	var lastStream []byte
 	defer func() {
 		elapsed := time.Since(start)
 		iptType := "iptables"
@@ -230,153 +231,178 @@ func (ipt *IPTables) Commit() (err error) {
 		} else {
 			logEvent = log.Trace()
 		}
-		logEvent.Dur("elapsed_ms", elapsed).Str("type", iptType).Bytes("buf", buf.Bytes()).Msg("iptables commit")
+		logEvent.Dur("elapsed_ms", elapsed).Str("type", iptType).Bytes("buf", lastStream).Msg("iptables commit")
 	}()
 
-	curRules, err := ipt.GetCurrentRules()
+	// build собирает поток рестора по СВЕЖЕМУ снимку live: Compile решает
+	// по нему, какие желания материализовать (delete отсутствующего
+	// правила скипается). Вынесено в замыкание ради повтора при гонке.
+	build := func() (data []byte, tableStarts []tableRange, err error) {
+		curRules, err := ipt.GetCurrentRules()
+		if err != nil {
+			return nil, nil, err
+		}
+
+		buf := new(bytes.Buffer)
+		ruleDropped := 0
+
+		// ipset sets are family-bound: a rule referencing an IPv4 set
+		// must never reach the IPv6 restore stream and vice versa,
+		// iptables-restore rejects such a commit as a whole ("The
+		// protocol family of set ... is not applicable"). Drop those
+		// commands instead of failing the entire batch. ipset names
+		// embed the family suffix: "_4" for IPv6, "_6" for IPv4
+		// (see netfilterTools.IPSet naming).
+		oppositeSuffix := []byte("_4")
+		if ipt.Proto() == ProtocolIPv4 {
+			oppositeSuffix = []byte("_6")
+		}
+		dropCrossFamily := func(rule Rule) bool {
+			for _, part := range rule {
+				if bytes.HasSuffix(part, oppositeSuffix) {
+					return true
+				}
+			}
+			return false
+		}
+		// Детерминированный порядок таблиц в потоке рестора: iptables-restore
+		// применяет таблицы последовательно и падает на первой ошибке, поэтому
+		// случайный порядок map давал недетерминированное частичное состояние
+		// ("какие хуки выжили" менялось от попытки к попытке). Сортировка
+		// даёт стабильный порядок (filter < mangle < nat) и воспроизводимые
+		// отказы.
+		tableNames := make([]string, 0, len(ipt.rules))
+		for tableName := range ipt.rules {
+			tableNames = append(tableNames, tableName)
+		}
+		slices.Sort(tableNames)
+		// границы таблиц в буфере - для потабличного фолбэка при отказе рестора
+		tableStarts = make([]tableRange, 0, len(tableNames))
+		for _, tableName := range tableNames {
+			table := ipt.rules[tableName]
+			curTable := curRules[tableName]
+
+			var tableExists bool
+			tableNameBytes := []byte(tableName)
+
+			commandsPrioritized := make(map[int8][]command)
+			for chainName, chain := range table {
+				chainNameBytes := []byte(chainName)
+				var curChain []Rule
+				if curTable[chainName] != nil {
+					curChain = curTable[chainName]
+				}
+				commands, priority, err := chain.Compile(chainNameBytes, curChain)
+				if err != nil {
+					return nil, nil, err
+				}
+				if commandsPrioritized[int8(priority)] == nil {
+					commandsPrioritized[int8(priority)] = make([]command, 0)
+				}
+				if len(commands) > 0 {
+					if !tableExists {
+						tableStarts = append(tableStarts, tableRange{name: tableNameBytes, start: buf.Len()})
+						buf.WriteByte('*')
+						buf.Write(tableNameBytes)
+						buf.WriteByte('\n')
+						tableExists = true
+					}
+					buf.WriteByte(':')
+					buf.Write(chainNameBytes)
+					buf.WriteString(" - [0:0]\n")
+					commandsPrioritized[int8(priority)] = append(commandsPrioritized[int8(priority)], commands...)
+				}
+			}
+
+			if !tableExists {
+				continue
+			}
+
+			priorities := make([]int8, 0, len(commandsPrioritized))
+			for priority := range commandsPrioritized {
+				priorities = append(priorities, priority)
+			}
+			slices.Sort(priorities)
+
+			for _, priority := range priorities {
+				for _, cmd := range commandsPrioritized[priority] {
+					switch cmd.Option {
+					case optionAppend:
+						if dropCrossFamily(cmd.Rule) {
+							ruleDropped++
+							continue
+						}
+						buf.WriteString("-A ")
+						buf.Write(cmd.Chain)
+						if len(cmd.Rule) > 0 {
+							buf.WriteByte(' ')
+							ruleWriteTo(buf, cmd.Rule)
+						}
+						buf.WriteByte('\n')
+					case optionDelete:
+						buf.WriteString("-D ")
+						buf.Write(cmd.Chain)
+						if len(cmd.Rule) > 0 {
+							buf.WriteByte(' ')
+							ruleWriteTo(buf, cmd.Rule)
+						}
+						buf.WriteByte('\n')
+					case optionInsert:
+						if dropCrossFamily(cmd.Rule) {
+							ruleDropped++
+							continue
+						}
+						buf.WriteString("-I ")
+						buf.Write(cmd.Chain)
+						buf.WriteByte(' ')
+						buf.WriteString(strconv.Itoa(cmd.RuleNum))
+						if len(cmd.Rule) > 0 {
+							buf.WriteByte(' ')
+							ruleWriteTo(buf, cmd.Rule)
+						}
+						buf.WriteByte('\n')
+					case optionFlush:
+						buf.WriteString("-F ")
+						buf.Write(cmd.Chain)
+						buf.WriteByte('\n')
+					case optionDeleteChain:
+						buf.WriteString("-X ")
+						buf.Write(cmd.Chain)
+						buf.WriteByte('\n')
+					}
+				}
+			}
+			buf.WriteString("COMMIT\n")
+		}
+
+		if ruleDropped > 0 {
+			log.Warn().Int("count", ruleDropped).Msg("dropped cross-family ipset rules")
+		}
+		return buf.Bytes(), tableStarts, nil
+	}
+
+	data, tableStarts, err := build()
 	if err != nil {
 		return err
 	}
-
-	// ipset sets are family-bound: a rule referencing an IPv4 set
-	// must never reach the IPv6 restore stream and vice versa,
-	// iptables-restore rejects such a commit as a whole ("The
-	// protocol family of set ... is not applicable"). Drop those
-	// commands instead of failing the entire batch. ipset names
-	// embed the family suffix: "_4" for IPv4, "_6" for IPv6
-	// (see netfilterTools.IPSet naming).
-	oppositeSuffix := []byte("_4")
-	if ipt.Proto() == ProtocolIPv4 {
-		oppositeSuffix = []byte("_6")
-	}
-	dropCrossFamily := func(rule Rule) bool {
-		for _, part := range rule {
-			if bytes.HasSuffix(part, oppositeSuffix) {
-				return true
-			}
-		}
-		return false
-	}
-	ruleDropped := 0
-	// Детерминированный порядок таблиц в потоке рестора: iptables-restore
-	// применяет таблицы последовательно и падает на первой ошибке, поэтому
-	// случайный порядок map давал недетерминированное частичное состояние
-	// ("какие хуки выжили" менялось от попытки к попытке). Сортировка
-	// даёт стабильный порядок (filter < mangle < nat) и воспроизводимые
-	// отказы.
-	tableNames := make([]string, 0, len(ipt.rules))
-	for tableName := range ipt.rules {
-		tableNames = append(tableNames, tableName)
-	}
-	slices.Sort(tableNames)
-	// границы таблиц в буфере - для потабличного фолбэка при отказе рестора
-	tableStarts := make([]tableRange, 0, len(tableNames))
-	for _, tableName := range tableNames {
-		table := ipt.rules[tableName]
-		curTable := curRules[tableName]
-
-		var tableExists bool
-		tableNameBytes := []byte(tableName)
-
-		commandsPrioritized := make(map[int8][]command)
-		for chainName, chain := range table {
-			chainNameBytes := []byte(chainName)
-			var curChain []Rule
-			if curTable[chainName] != nil {
-				curChain = curTable[chainName]
-			}
-			commands, priority, err := chain.Compile(chainNameBytes, curChain)
-			if err != nil {
-				return err
-			}
-			if commandsPrioritized[int8(priority)] == nil {
-				commandsPrioritized[int8(priority)] = make([]command, 0)
-			}
-			if len(commands) > 0 {
-				if !tableExists {
-					tableStarts = append(tableStarts, tableRange{name: tableNameBytes, start: buf.Len()})
-					buf.WriteByte('*')
-					buf.Write(tableNameBytes)
-					buf.WriteByte('\n')
-					tableExists = true
-				}
-				buf.WriteByte(':')
-				buf.Write(chainNameBytes)
-				buf.WriteString(" - [0:0]\n")
-				commandsPrioritized[int8(priority)] = append(commandsPrioritized[int8(priority)], commands...)
-			}
-		}
-
-		if !tableExists {
-			continue
-		}
-
-		priorities := make([]int8, 0, len(commandsPrioritized))
-		for priority := range commandsPrioritized {
-			priorities = append(priorities, priority)
-		}
-		slices.Sort(priorities)
-
-		for _, priority := range priorities {
-			for _, cmd := range commandsPrioritized[priority] {
-				switch cmd.Option {
-				case optionAppend:
-					if dropCrossFamily(cmd.Rule) {
-						ruleDropped++
-						continue
-					}
-					buf.WriteString("-A ")
-					buf.Write(cmd.Chain)
-					if len(cmd.Rule) > 0 {
-						buf.WriteByte(' ')
-						ruleWriteTo(buf, cmd.Rule)
-					}
-					buf.WriteByte('\n')
-				case optionDelete:
-					buf.WriteString("-D ")
-					buf.Write(cmd.Chain)
-					if len(cmd.Rule) > 0 {
-						buf.WriteByte(' ')
-						ruleWriteTo(buf, cmd.Rule)
-					}
-					buf.WriteByte('\n')
-				case optionInsert:
-					if dropCrossFamily(cmd.Rule) {
-						ruleDropped++
-						continue
-					}
-					buf.WriteString("-I ")
-					buf.Write(cmd.Chain)
-					buf.WriteByte(' ')
-					buf.WriteString(strconv.Itoa(cmd.RuleNum))
-					if len(cmd.Rule) > 0 {
-						buf.WriteByte(' ')
-						ruleWriteTo(buf, cmd.Rule)
-					}
-					buf.WriteByte('\n')
-				case optionFlush:
-					buf.WriteString("-F ")
-					buf.Write(cmd.Chain)
-					buf.WriteByte('\n')
-				case optionDeleteChain:
-					buf.WriteString("-X ")
-					buf.Write(cmd.Chain)
-					buf.WriteByte('\n')
-				}
-			}
-		}
-		buf.WriteString("COMMIT\n")
-	}
-
-	if buf.Len() == 0 {
+	if len(data) == 0 {
 		return nil
 	}
-	if ruleDropped > 0 {
-		log.Warn().Int("count", ruleDropped).Msg("dropped cross-family ipset rules")
+	lastStream = data
+	restoreErr := ipt.executable.Restore(data)
+	// Гонка окна Save->Restore (живой кейс owrt 16.12.2026: 500 на bulk-PUT
+	// групп): параллельный писатель (каскадные OUTPUT-хуки mawg, ndm
+	// Кинетика) снимает правило ПОСЛЕ снимка, но ДО рестора - -D бьёт мимо
+	// и валит весь поток. Пожелания идемпотентны: пересобираем поток на
+	// свежем снимке (delete отсутствующего скипнется) и повторяем раз.
+	if restoreErr != nil && isStaleRuleDelete(restoreErr) {
+		log.Warn().Err(restoreErr).Msg("iptables commit: rule vanished between save and restore, rebuilding on fresh snapshot")
+		if data2, starts2, berr := build(); berr == nil {
+			data, tableStarts, lastStream = data2, starts2, data2
+			restoreErr = ipt.executable.Restore(data)
+		}
 	}
-
-	data := buf.Bytes()
-	if err := ipt.executable.Restore(data); err != nil {
+	if restoreErr != nil {
 		// Потабличный фолбэк (Кинетик 03.11, инцидент геоблока): отказ
 		// общего потока раньше хоронил ВСЕ таблицы - poisoned-хвост в одной
 		// из них валил коммит каждого ретрая (reconcile бьётся каждые 30с
@@ -385,7 +411,7 @@ func (ipt *IPTables) Commit() (err error) {
 		// упавший поток целиком уходит в лог для диагностики. Таблицы,
 		// применившиеся в общем потоке, могут дать дубликаты правил -
 		// следующая Commit их снимает (точные -D / -F у override).
-		log.Error().Err(err).Int("bytes", len(data)).Msg("iptables commit failed, retrying table-by-table")
+		log.Error().Err(restoreErr).Int("bytes", len(data)).Msg("iptables commit failed, retrying table-by-table")
 		starts := make([]int, 0, len(tableStarts)+1)
 		for _, tr := range tableStarts {
 			starts = append(starts, tr.start)
@@ -406,4 +432,11 @@ func (ipt *IPTables) Commit() (err error) {
 	}
 
 	return nil
+}
+
+// isStaleRuleDelete - отказ рестора из-за -D правила, которого уже нет:
+// снимок live устарел в окне между Save и Restore.
+func isStaleRuleDelete(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "RULE_DELETE failed") &&
+		strings.Contains(err.Error(), "No such file or directory")
 }

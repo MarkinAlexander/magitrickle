@@ -4,6 +4,7 @@ package iptables
 
 import (
 	"bytes"
+	"fmt"
 	"errors"
 	"reflect"
 	"strings"
@@ -740,5 +741,49 @@ func TestInvalidOptionPhrases(t *testing.T) {
 		if got := invalidOption(stderr); got != want {
 			t.Fatalf("invalidOption(%q) = %v, ждём %v", stderr, got, want)
 		}
+	}
+}
+
+// racingFake подражает параллельному писателю в окне Save->Restore: у
+// правила есть снапшок на Save, но к моменту Restore его уже снял чужой
+// процесс (каскадные OUTPUT-хуки mawg, ndm Кинетика) - restore
+// отказывает RULE_DELETE no such rule.
+type racingFake struct {
+	*FakeIPTables
+	raced bool
+}
+
+func (r *racingFake) Restore(data []byte) error {
+	if !r.raced && bytes.Contains(data, []byte("\n-D ")) {
+		r.raced = true
+		// чужой писатель снял все правила между Save и Restore
+		r.FakeIPTables.rules = map[string]map[string][]Rule{}
+		return fmt.Errorf("iptables-restore failed: exit status 4: iptables-restore v1.8.10 (nf_tables): \nline 24: RULE_DELETE failed (No such file or directory): rule in chain OUTPUT\n")
+	}
+	return r.FakeIPTables.Restore(data)
+}
+
+// TestCommitRetriesOnVanishedRule: желание delete правила, исчезнувшего в
+// окне Save->Restore, не должно валить коммит - поток пересобирается на
+// свежем снимке (delete отсутствующего скипается) и повторяется раз
+// (живой кейс owrt 16.12.2026: 500 на bulk-PUT групп).
+func TestCommitRetriesOnVanishedRule(t *testing.T) {
+	fake := &racingFake{FakeIPTables: NewFakeIPTables(ProtocolIPv4)}
+	fake.SetInitialRules("mangle", "OUTPUT", [][]string{{"-j", "MT_g1"}})
+	ipt := NewIPTables(fake)
+	if err := ipt.RegisterChainPatch("mangle", "OUTPUT"); err != nil {
+		t.Fatal(err)
+	}
+	if err := ipt.Delete("mangle", "OUTPUT", "-j", "MT_g1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := ipt.Commit(); err != nil {
+		t.Fatalf("Commit должен пережить исчезнувшее правило: %v", err)
+	}
+	if got := fake.GetRules("mangle", "OUTPUT"); len(got) != 0 {
+		t.Fatalf("правило должно быть снято повтором: %v", got)
+	}
+	if !fake.raced {
+		t.Fatal("тест не воспроизвёл гонку")
 	}
 }
