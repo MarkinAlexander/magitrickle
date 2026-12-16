@@ -942,6 +942,10 @@ func (r *IPSetToLink) enable() error {
 		return err
 	}
 
+	// в таблицу группы должны вести только текущие марки (группы и
+	// relay): схлопываем осиротевшие правила прошлых включений
+	r.sweepStaleTableRules(r.mark, r.relayMark)
+
 	err = r.insertIPRoute()
 	if err != nil {
 		return err
@@ -977,6 +981,43 @@ func (r *IPSetToLink) Enable() error {
 	return err
 }
 
+// sweepStaleTableRules - удаляет fwmark-правила, ведущие в таблицу
+// группы, кроме перечисленных марок. Утечка relay-марок (слово владельца
+// 17.12.2026): после рестарта демона или сорванного teardown в kernel
+// остаются правила со старыми марками - распределитель считает их
+// занятыми и выделяет новые, старые не схлопываются. Групповая марка
+// равна номеру таблицы (getUnusedMarkAndTable), поэтому признак чужого
+// правила - наша таблица с другой маркой. Чистка не валит включение:
+// неудача значит лишь, что утечка останется до следующей попытки.
+func (r *IPSetToLink) sweepStaleTableRules(keep ...uint32) {
+	rules, err := netlink.RuleList(nl.FAMILY_ALL)
+	if err != nil {
+		log.Warn().Err(err).Msg("relay mark sweep: rule list failed")
+		return
+	}
+	keepSet := make(map[uint32]bool, len(keep))
+	for _, mark := range keep {
+		keepSet[mark] = true
+	}
+	swept := 0
+	for i := range rules {
+		rule := rules[i]
+		if rule.Table != r.table || keepSet[rule.Mark] {
+			continue
+		}
+		if err := netlink.RuleDel(&rule); err != nil && !errors.Is(err, unix.ENOENT) {
+			log.Warn().Err(err).Uint32("mark", rule.Mark).Int("table", rule.Table).
+				Msg("relay mark sweep: delete failed")
+			continue
+		}
+		swept++
+	}
+	if swept > 0 {
+		log.Info().Int("table", r.table).Int("swept", swept).
+			Msg("swept stale fwmark rules into group table")
+	}
+}
+
 func (r *IPSetToLink) disable() error {
 	if !r.enabled.Load() {
 		return nil
@@ -994,6 +1035,9 @@ func (r *IPSetToLink) disable() error {
 	if err := r.deleteIPRule(); err != nil {
 		return err
 	}
+	// таблица уходит целиком: снести и правила, которые указатели не
+	// помнили (утечка прошлых инкарнаций)
+	r.sweepStaleTableRules()
 	r.enabled.Store(false)
 	return nil
 }
@@ -1022,7 +1066,13 @@ func (r *IPSetToLink) ClearIfDisabled() error {
 	if err := r.deleteIPRoute(); err != nil {
 		return err
 	}
-	return r.deleteIPRule()
+	if err := r.deleteIPRule(); err != nil {
+		return err
+	}
+	// восстановление после сбоя: память о правилах могла умереть вместе
+	// с прошлой инкарнацией - снести всё, что ведёт в нашу таблицу
+	r.sweepStaleTableRules()
+	return nil
 }
 
 func (r *IPSetToLink) LinkUpHook(event netlink.LinkUpdate) error {
