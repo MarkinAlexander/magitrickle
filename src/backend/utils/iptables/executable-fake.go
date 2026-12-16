@@ -173,8 +173,12 @@ func (ipt *FakeIPTables) Restore(data []byte) error {
 				chainRules := ipt.rules[currentTable][chain]
 				found := false
 
+				// реальный restore эквивалентен в записи чисел: -D с
+				// десятичной маркой снимает hex-правило из save (живая
+				// проверка owrt 17.12.2026) - фейк сравнивает так же
+				r = canonicalRuleTokens(r)
 				for i, cr := range chainRules {
-					if ruleEqual(cr, r) {
+					if ruleEqual(canonicalRuleTokens(cr), r) {
 						ipt.rules[currentTable][chain] =
 							append(chainRules[:i], chainRules[i+1:]...)
 						found = true

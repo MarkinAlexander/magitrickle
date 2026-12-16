@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -170,8 +171,11 @@ func (ipt *IPTables) GetCurrentRules() (map[string]map[string][]Rule, error) {
 			}
 			switch fields[0][1] {
 			case 'A': // Append
-				// fields[2:] - правило без оператора
-				rules[currentTable][chainName] = append(rules[currentTable][chainName], fields[2:])
+				// fields[2:] - правило без оператора; канонизируем
+				// mark-числа (0x-hex из save -> десятичные), чтобы
+				// строковые сравнения с желаниями не расходились вечно
+				rules[currentTable][chainName] = append(rules[currentTable][chainName],
+					canonicalRuleTokens(fields[2:]))
 
 			default:
 				return nil, fmt.Errorf("unknown iptables command %q", fields[0])
@@ -307,15 +311,35 @@ func (ipt *IPTables) Commit() (err error) {
 						buf.WriteByte('\n')
 						tableExists = true
 					}
-					buf.WriteByte(':')
-					buf.Write(chainNameBytes)
-					buf.WriteString(" - [0:0]\n")
+					// объявление цепочки в потоке создаёт её в батче и
+					// ПРЯЧЕТ от -D её kernel-правила (живой кейс owrt
+					// 17.12.2026: RULE_DELETE ENOENT по существующему
+					// правилу валил весь транзакт mangle, каждый reconcile
+					// откатывался, PUT override отдавал 500). Объявляем
+					// только отсутствующие в kernel цепочки - для
+					// существующих все операции работают по имени.
+					if curTable[chainName] == nil {
+						buf.WriteByte(':')
+						buf.Write(chainNameBytes)
+						buf.WriteString(" - [0:0]\n")
+					}
 					commandsPrioritized[int8(priority)] = append(commandsPrioritized[int8(priority)], commands...)
 				}
 			}
 
 			if !tableExists {
 				continue
+			}
+
+			// снос цепочки: снимаем все живые прыжки на неё по всему
+			// столу ДО -X, иначе CHAIN_DEL Resource busy валит транзакт
+			// (осиротевшие legacy-прыжки на базовых цепочках никто не
+			// держит в желаниях - живой кейс owrt 17.12.2026: -A OUTPUT
+			// -j MT_<группа> от старого бинаря). -D матчится по состоянию
+			// kernel на старте транзакта, поэтому порядок с -F других
+			// цепочек не важен.
+			if sweep := chainDeleteSweep(table, curTable, commandsPrioritized); len(sweep) > 0 {
+				commandsPrioritized[126] = append(commandsPrioritized[126], sweep...)
 			}
 
 			priorities := make([]int8, 0, len(commandsPrioritized))
@@ -394,13 +418,34 @@ func (ipt *IPTables) Commit() (err error) {
 	// групп): параллельный писатель (каскадные OUTPUT-хуки mawg, ndm
 	// Кинетика) снимает правило ПОСЛЕ снимка, но ДО рестора - -D бьёт мимо
 	// и валит весь поток. Пожелания идемпотентны: пересобираем поток на
-	// свежем снимке (delete отсутствующего скипнется) и повторяем раз.
+	// свежем снимке (delete отсутствующего скипается) и повторяем раз.
 	if restoreErr != nil && isStaleRuleDelete(restoreErr) {
 		log.Warn().Err(restoreErr).Msg("iptables commit: rule vanished between save and restore, rebuilding on fresh snapshot")
 		if data2, starts2, berr := build(); berr == nil {
 			data, tableStarts, lastStream = data2, starts2, data2
 			restoreErr = ipt.executable.Restore(data)
 		}
+	}
+	// Толерантный проход (живой кейс owrt 17.12.2026, вечный откат
+	// транзакта reconcile): -D правила, которого нет, и -X цепочки,
+	// которая ещё занята, вырезаются из потока с повтором рестора -
+	// остальное должно примениться, ядовитая строка дождётся следующего
+	// тика. Вырезается только заведомо переживоемое (-D/-X), синтаксис
+	// и отсутствие цепочки под -A остаются ошибкой.
+	for range 8 {
+		if restoreErr == nil {
+			break
+		}
+		drop := benignDropLines(restoreErr, data)
+		if len(drop) == 0 {
+			break
+		}
+		data = removeStreamLines(data, drop)
+		tableStarts = scanTableRanges(data)
+		lastStream = data
+		log.Warn().Err(restoreErr).Int("dropped_lines", len(drop)).
+			Msg("iptables commit: dropped benign delete lines, retrying without them")
+		restoreErr = ipt.executable.Restore(data)
 	}
 	if restoreErr != nil {
 		// Потабличный фолбэк (Кинетик 03.11, инцидент геоблока): отказ
@@ -421,9 +466,19 @@ func (ipt *IPTables) Commit() (err error) {
 		for i, tr := range tableStarts {
 			table := data[starts[i]:starts[i+1]]
 			if err := ipt.executable.Restore(table); err != nil {
-				log.Error().Err(err).Str("table", string(tr.name)).Bytes("stream", table).
-					Msg("iptables commit: table stream failed")
-				errs = append(errs, fmt.Errorf("table %s: %w", tr.name, err))
+				// и внутри одной таблицы ядовитая строка не должна
+				// хоронить остальные
+				if drop := benignDropLines(err, table); len(drop) > 0 {
+					table = removeStreamLines(table, drop)
+					log.Warn().Err(err).Str("table", string(tr.name)).Int("dropped_lines", len(drop)).
+						Msg("iptables commit: table stream dropped benign delete lines")
+					err = ipt.executable.Restore(table)
+				}
+				if err != nil {
+					log.Error().Err(err).Str("table", string(tr.name)).Bytes("stream", table).
+						Msg("iptables commit: table stream failed")
+					errs = append(errs, fmt.Errorf("table %s: %w", tr.name, err))
+				}
 			}
 		}
 		if len(errs) > 0 {
@@ -439,4 +494,135 @@ func (ipt *IPTables) Commit() (err error) {
 func isStaleRuleDelete(err error) bool {
 	return err != nil && strings.Contains(err.Error(), "RULE_DELETE failed") &&
 		strings.Contains(err.Error(), "No such file or directory")
+}
+
+// chainDeleteSweep - команды -D, снимающие живые прыжки на умирающие
+// (chainDelete) цепочки со ВСЕХ цепочек стола, включая неуправляемые
+// желаниями (осиротевший legacy -A OUTPUT -j MT_x от старого бинаря).
+// Без этого -X бьётся об Resource busy и валит транзакт.
+func chainDeleteSweep(table map[string]chain, curTable map[string][]Rule, commandsPrioritized map[int8][]command) []command {
+	var dying []string
+	for chainName, ch := range table {
+		if _, isDelete := ch.(*chainDelete); isDelete && curTable[chainName] != nil {
+			dying = append(dying, chainName)
+		}
+	}
+	if len(dying) == 0 {
+		return nil
+	}
+	dyingSet := make(map[string]bool, len(dying))
+	for _, name := range dying {
+		dyingSet[name] = true
+	}
+	// дедуп против уже собранных -D: второй одинаковый -D бьёт ENOENT
+	emitted := make(map[string]bool)
+	for _, cmds := range commandsPrioritized {
+		for _, cmd := range cmds {
+			if cmd.Option == optionDelete {
+				emitted[string(cmd.Chain)+" "+cmd.Rule.String()] = true
+			}
+		}
+	}
+	var out []command
+	for parentChain, rules := range curTable {
+		if dyingSet[parentChain] {
+			continue // сама умирающая цепочка: -F снесёт содержимое
+		}
+		for _, rule := range rules {
+			if !ruleJumpsToChain(rule, dyingSet) {
+				continue
+			}
+			key := parentChain + " " + rule.String()
+			if emitted[key] {
+				continue
+			}
+			emitted[key] = true
+			out = append(out, command{Option: optionDelete, Chain: []byte(parentChain), Rule: rule})
+		}
+	}
+	return out
+}
+
+// ruleJumpsToChain - прыгает ли правило на одну из цепочек targets.
+func ruleJumpsToChain(rule Rule, targets map[string]bool) bool {
+	for i := 0; i+1 < len(rule); i++ {
+		if (string(rule[i]) == "-j" || string(rule[i]) == "-g") && targets[string(rule[i+1])] {
+			return true
+		}
+	}
+	return false
+}
+
+// Форматы ошибок restore: nf_tables "line 27: RULE_DELETE failed (No such
+// file or directory)" и legacy "line 4 failed: Bad rule (does a
+// matching rule exist in that chain?)".
+var nftFailRe = regexp.MustCompile(`line (\d+): (RULE_DELETE|CHAIN_DEL) failed \(([^)]+)\)`)
+var legacyFailRe = regexp.MustCompile(`line (\d+) failed: Bad rule`)
+
+// benignDropLines - номера (1-based) строк потока, чей отказ можно
+// пережить вырезанием: -D уже отсутствующего правила (желание
+// удовлетворено) и -X занятой/исчезнувшей цепочки (дождётся следующего
+// тика). Прочее (синтаксис, -A в несуществующую цепочку) не вырезается.
+func benignDropLines(err error, data []byte) map[int]bool {
+	text := err.Error()
+	drop := make(map[int]bool)
+	for _, m := range nftFailRe.FindAllStringSubmatch(text, -1) {
+		if m[3] == "No such file or directory" || m[3] == "Resource busy" {
+			if n, conv := strconv.Atoi(m[1]); conv == nil {
+				drop[n] = true
+			}
+		}
+	}
+	for _, m := range legacyFailRe.FindAllStringSubmatch(text, -1) {
+		if n, conv := strconv.Atoi(m[1]); conv == nil {
+			drop[n] = true
+		}
+	}
+	for n := range drop {
+		line := streamLine(data, n)
+		if line == nil || !(bytes.HasPrefix(line, []byte("-D ")) || bytes.HasPrefix(line, []byte("-X "))) {
+			delete(drop, n)
+		}
+	}
+	if len(drop) == 0 {
+		return nil
+	}
+	return drop
+}
+
+func streamLine(data []byte, n int) []byte {
+	lines := bytes.Split(data, []byte("\n"))
+	if n < 1 || n > len(lines) {
+		return nil
+	}
+	return lines[n-1]
+}
+
+func removeStreamLines(data []byte, drop map[int]bool) []byte {
+	var out bytes.Buffer
+	lines := bytes.Split(data, []byte("\n"))
+	for i, line := range lines {
+		if i == len(lines)-1 && len(line) == 0 {
+			break // хвостовой разрыв строки
+		}
+		if drop[i+1] {
+			continue
+		}
+		out.Write(line)
+		out.WriteByte('\n')
+	}
+	return out.Bytes()
+}
+
+// scanTableRanges - границы таблиц в потоке по строкам *table.
+func scanTableRanges(data []byte) []tableRange {
+	var out []tableRange
+	off := 0
+	for _, line := range bytes.Split(data, []byte("\n")) {
+		if len(line) > 0 && line[0] == '*' {
+			out = append(out, tableRange{name: append([]byte(nil), line[1:]...), start: off})
+		}
+		off += len(line) + 1
+	}
+	return out
 }

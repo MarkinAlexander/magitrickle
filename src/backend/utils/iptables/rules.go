@@ -2,6 +2,7 @@ package iptables
 
 import (
 	"bytes"
+	"strconv"
 	"strings"
 )
 
@@ -47,6 +48,58 @@ func ruleFromStrings(s []string) Rule {
 		r[i] = []byte(part)
 	}
 	return r
+}
+
+// markValueFlags - флаги, чьи значения это число или число/маска. Ядро
+// отдаёт их в save как 0x-hex (например "--mark 0x4d616796"), а желания
+// код строит десятичными: без канонизации снапшота строковое сравнение
+// в Compile/verify всегда расходится (живой кейс owrt 17.12.2026:
+// вечный -F/-A churn переопределения и \"hooks missing\" каждый тик).
+var markValueFlags = map[string]bool{
+	"--mark":       true,
+	"--set-mark":   true,
+	"--set-xmark":  true,
+	"--nfmask":     true,
+	"--ctmask":     true,
+}
+
+// canonicalRuleTokens - числа после mark-флагов приводятся к десятичной
+// записи; остальные токены не трогаются (CIDR, имена и пр.).
+func canonicalRuleTokens(rule Rule) Rule {
+	out := rule
+	for i := 1; i < len(rule); i++ {
+		if !markValueFlags[string(rule[i-1])] {
+			continue
+		}
+		if v, changed := canonicalNumToken(rule[i]); changed {
+			if &out[0] == &rule[0] {
+				out = append(Rule{}, rule...)
+			}
+			out[i] = v
+		}
+	}
+	return out
+}
+
+// canonicalNumToken - "0x.." или "0x../0x.." в десятичную запись; всё
+// остальное (уже десятичное, не число) возвращается как есть.
+func canonicalNumToken(tok []byte) ([]byte, bool) {
+	parts := bytes.Split(tok, []byte("/"))
+	changed := false
+	for i, p := range parts {
+		if len(p) > 2 && (p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) {
+			v, err := strconv.ParseUint(string(p[2:]), 16, 64)
+			if err != nil {
+				return tok, false
+			}
+			parts[i] = []byte(strconv.FormatUint(v, 10))
+			changed = true
+		}
+	}
+	if !changed {
+		return tok, false
+	}
+	return bytes.Join(parts, []byte("/")), true
 }
 
 // ruleWriteTo записывает правило в буфер через пробелы

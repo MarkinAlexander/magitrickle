@@ -191,10 +191,13 @@ func (ipt *realIPTables) Restore(data []byte) error {
 }
 
 // restoreErrorContext extracts the failing stream line referenced by
-// iptables-restore ("line N failed") so the error names the actual rule
-// instead of an opaque line number.
+// iptables-restore so the error names the actual rule instead of an
+// opaque line number. Оба живых формата: nf_tables "line 27: RULE_DELETE
+// failed (...)" и legacy "line 4 failed: Bad rule ..." - прежний регэксп
+// без ": OP" не матчил nf_tables и контекст молча терялся (кейс owrt
+// 17.12.2026: разбирали вечный ENOENT без текста строки).
 func restoreErrorContext(stderr string, data []byte) string {
-	m := regexp.MustCompile(`line (\d+) failed`).FindStringSubmatch(stderr)
+	m := regexp.MustCompile(`line (\d+)(?:: [A-Z_]+)? failed`).FindStringSubmatch(stderr)
 	if m == nil {
 		return ""
 	}

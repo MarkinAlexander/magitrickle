@@ -597,6 +597,12 @@ func TestRestoreErrorContext(t *testing.T) {
 	if got := restoreErrorContext("no line info", []byte(stream)); got != "" {
 		t.Fatalf("want empty, got %q", got)
 	}
+	// nf_tables-формат (живой кейс owrt 17.12.2026): "line N: OP failed",
+	// прежний регэксп без ": OP" его не матчил и контекст терялся
+	nft := "iptables-restore v1.8.10 (nf_tables): \nline 4: RULE_DELETE failed (No such file or directory): rule in chain MT_OUTPUT\n"
+	if got := restoreErrorContext(nft, []byte(stream)); got != want {
+		t.Fatalf("nf_tables формат: got %q, want %q", got, want)
+	}
 	if got := restoreErrorContext("line 99 failed", []byte(stream)); got != "" {
 		t.Fatalf("line beyond stream: want empty, got %q", got)
 	}
@@ -785,5 +791,208 @@ func TestCommitRetriesOnVanishedRule(t *testing.T) {
 	}
 	if !fake.raced {
 		t.Fatal("тест не воспроизвёл гонку")
+	}
+}
+
+// Живой кейс owrt 17.12.2026 (500 на PUT override, вечный откат
+// транзакта reconcile): объявление пользовательской цепочки в потоке
+// restore прячет её kernel-правила от -D (iptables-nft) - RULE_DELETE
+// ENOENT по существующему правилу. build() объявляет только
+// отсутствующие в kernel цепочки: по существующей операции идут по имени.
+func TestCommitSkipsDeclarationForExistingChain(t *testing.T) {
+	rec := &recordingFake{FakeIPTables: NewFakeIPTables(ProtocolIPv4)}
+	rec.SetInitialRules("mangle", "MT_OUTPUT", [][]string{{"-j", "MT_g1"}})
+	ipt := NewIPTables(rec)
+	if err := ipt.RegisterChainPatch("mangle", "MT_OUTPUT"); err != nil {
+		t.Fatal(err)
+	}
+	if err := ipt.Delete("mangle", "MT_OUTPUT", "-j", "MT_g1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := ipt.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	stream := string(rec.calls[0])
+	if strings.Contains(stream, ":MT_OUTPUT -") {
+		t.Fatalf("существующая цепочка не должна объявляться: %q", stream)
+	}
+	if !strings.Contains(stream, "-D MT_OUTPUT -j MT_g1") {
+		t.Fatalf("в потоке должен быть -D по существующему правилу: %q", stream)
+	}
+	if got := rec.GetRules("mangle", "MT_OUTPUT"); len(got) != 0 {
+		t.Fatalf("правило должно быть снято: %v", got)
+	}
+}
+
+// Новая цепочка обязана объявляться - иначе restore не примет -A.
+func TestCommitDeclaresNewChain(t *testing.T) {
+	rec := &recordingFake{FakeIPTables: NewFakeIPTables(ProtocolIPv4)}
+	ipt := NewIPTables(rec)
+	if err := ipt.RegisterChainOverride("mangle", "MT_new"); err != nil {
+		t.Fatal(err)
+	}
+	if err := ipt.Append("mangle", "MT_new", "-j", "ACCEPT"); err != nil {
+		t.Fatal(err)
+	}
+	if err := ipt.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(rec.calls[0]), ":MT_new - [0:0]") {
+		t.Fatalf("новая цепочка должна объявляться в потоке: %q", rec.calls[0])
+	}
+}
+
+// Канонизация mark-чисел: save отдаёт 0x-hex, желания - десятичные; без
+// приведения сравнение всегда расходится (churn -F/-A и вечные "hooks
+// missing" на reconcile, живой кейс owrt 17.12.2026).
+func TestSnapshotMarkCanonicalization(t *testing.T) {
+	rec := &recordingFake{FakeIPTables: NewFakeIPTables(ProtocolIPv4)}
+	rec.SetInitialRules("mangle", "MT_OUTPUT", [][]string{
+		{"-m", "mark", "--mark", "0x4d616796", "-j", "RETURN"},
+	})
+	ipt := NewIPTables(rec)
+	if err := ipt.RegisterChainPatch("mangle", "MT_OUTPUT"); err != nil {
+		t.Fatal(err)
+	}
+	if err := ipt.Delete("mangle", "MT_OUTPUT", "-m", "mark", "--mark", "1298229142", "-j", "RETURN"); err != nil {
+		t.Fatal(err)
+	}
+	if err := ipt.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if got := rec.GetRules("mangle", "MT_OUTPUT"); len(got) != 0 {
+		t.Fatalf("hex-правило должно сниматься десятичным желанием: %v", got)
+	}
+}
+
+// Переопределение существующей цепочки с hex-марками: после канонизации
+// снапшот равен желаниям - коммит без работы (не вечный -F/-A).
+func TestOverrideStableAcrossMarkNotation(t *testing.T) {
+	rec := &recordingFake{FakeIPTables: NewFakeIPTables(ProtocolIPv4)}
+	rec.SetInitialRules("mangle", "MT_g", [][]string{
+		{"-m", "set", "--match-set", "mt_g_4", "dst", "-j", "MARK", "--set-mark", "0x4d616793"},
+	})
+	ipt := NewIPTables(rec)
+	if err := ipt.RegisterChainOverride("mangle", "MT_g"); err != nil {
+		t.Fatal(err)
+	}
+	if err := ipt.Append("mangle", "MT_g", "-m", "set", "--match-set", "mt_g_4", "dst", "-j", "MARK", "--set-mark", "1298229139"); err != nil {
+		t.Fatal(err)
+	}
+	if err := ipt.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if len(rec.calls) != 0 {
+		t.Fatalf("идентичная запись не должна порождать поток: %q", rec.calls[0])
+	}
+}
+
+// Снос цепочки снимает прыжки на неё со всех цепочек стола - включая
+// осиротевший legacy-прыжок на базовой цепочке, который не держит ни
+// одно желание (иначе -X Resource busy валил весь транзакт, живой кейс
+// owrt 17.12.2026: -A OUTPUT -j MT_x от старого бинаря).
+func TestChainDeleteSweepsOrphanJumps(t *testing.T) {
+	rec := &recordingFake{FakeIPTables: NewFakeIPTables(ProtocolIPv4)}
+	rec.SetInitialRules("mangle", "OUTPUT", [][]string{{"-j", "MT_dead"}})
+	rec.SetInitialRules("mangle", "PREROUTING", [][]string{{"-j", "MT_dead"}})
+	rec.SetInitialRules("mangle", "MT_dead", [][]string{{"-j", "ACCEPT"}})
+	ipt := NewIPTables(rec)
+	if err := ipt.RegisterChainDelete("mangle", "MT_dead"); err != nil {
+		t.Fatal(err)
+	}
+	if err := ipt.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	stream := string(rec.calls[0])
+	if !strings.Contains(stream, "-D OUTPUT -j MT_dead") || !strings.Contains(stream, "-D PREROUTING -j MT_dead") {
+		t.Fatalf("sweep должен снять прыжки с базовых цепочек: %q", stream)
+	}
+	if rec.ChainExists("mangle", "MT_dead") {
+		t.Fatal("цепочка должна быть снесена")
+	}
+	if len(rec.GetRules("mangle", "OUTPUT")) != 0 || len(rec.GetRules("mangle", "PREROUTING")) != 0 {
+		t.Fatal("осиротевшие прыжки должны быть сняты")
+	}
+}
+
+// enoentAlwaysFake: -D никогда не находит правила (как реальный restore
+// по объявленной цепочке) - пересборка на свежем снимке не помогает,
+// спасти может только вырезание строки.
+type enoentAlwaysFake struct {
+	*FakeIPTables
+}
+
+func (e *enoentAlwaysFake) Restore(data []byte) error {
+	lines := bytes.Split(data, []byte("\n"))
+	for i, line := range lines {
+		if bytes.HasPrefix(line, []byte("-D ")) {
+			return fmt.Errorf("iptables-restore failed: exit status 4: iptables-restore v1.8.10 (nf_tables): \nline %d: RULE_DELETE failed (No such file or directory): rule in chain MT_OUTPUT\n", i+1)
+		}
+	}
+	return e.FakeIPTables.Restore(data)
+}
+
+// Толерантный проход: ядовитый -D вырезается, остальной транзакт
+// применяется (живой кейс owrt 17.12.2026 - вечный откат reconcile).
+func TestCommitStripsBenignDeleteLine(t *testing.T) {
+	fake := &enoentAlwaysFake{FakeIPTables: NewFakeIPTables(ProtocolIPv4)}
+	fake.SetInitialRules("mangle", "MT_OUTPUT", [][]string{{"-j", "MT_g1"}})
+	fake.SetInitialRules("mangle", "MT_g2", [][]string{{"-j", "DROP"}})
+	ipt := NewIPTables(fake)
+	if err := ipt.RegisterChainPatch("mangle", "MT_OUTPUT"); err != nil {
+		t.Fatal(err)
+	}
+	if err := ipt.Delete("mangle", "MT_OUTPUT", "-j", "MT_g1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := ipt.RegisterChainOverride("mangle", "MT_g2"); err != nil {
+		t.Fatal(err)
+	}
+	if err := ipt.Append("mangle", "MT_g2", "-j", "ACCEPT"); err != nil {
+		t.Fatal(err)
+	}
+	if err := ipt.Commit(); err != nil {
+		t.Fatalf("ядовитый -D не должен хоронить транзакт: %v", err)
+	}
+	if got := fake.GetRules("mangle", "MT_g2"); len(got) != 1 || got[0][1] != "ACCEPT" {
+		t.Fatalf("соседняя цепочка должна примениться: %v", got)
+	}
+}
+
+// busyOnceFake: первый -X всегда занят (на цепочку ещё прыгают).
+type busyOnceFake struct {
+	*FakeIPTables
+	failed bool
+}
+
+func (b *busyOnceFake) Restore(data []byte) error {
+	if !b.failed {
+		if idx := bytes.Index(data, []byte("\n-X ")); idx >= 0 {
+			lineNo := bytes.Count(data[:idx+1], []byte("\n")) + 1
+			b.failed = true
+			return fmt.Errorf("iptables-restore failed: exit status 4: iptables-restore v1.8.10 (nf_tables): \nline %d: CHAIN_DEL failed (Resource busy): chain MT_dead\n", lineNo)
+		}
+	}
+	return b.FakeIPTables.Restore(data)
+}
+
+// Занятая цепочка откладывается на следующий тик (-X вырезается), но
+// прыжки на неё снимаются этим же транзактом.
+func TestCommitDefersBusyChainDelete(t *testing.T) {
+	fake := &busyOnceFake{FakeIPTables: NewFakeIPTables(ProtocolIPv4)}
+	fake.SetInitialRules("mangle", "OUTPUT", [][]string{{"-j", "MT_dead"}})
+	fake.SetInitialRules("mangle", "MT_dead", [][]string{{"-j", "ACCEPT"}})
+	ipt := NewIPTables(fake)
+	if err := ipt.RegisterChainDelete("mangle", "MT_dead"); err != nil {
+		t.Fatal(err)
+	}
+	if err := ipt.Commit(); err != nil {
+		t.Fatalf("занятая цепочка должна откладываться, не валить транзакт: %v", err)
+	}
+	if !fake.ChainExists("mangle", "MT_dead") {
+		t.Fatal("цепочка должна остаться на следующий тик")
+	}
+	if len(fake.GetRules("mangle", "OUTPUT")) != 0 {
+		t.Fatalf("прыжок должен быть снят: %v", fake.GetRules("mangle", "OUTPUT"))
 	}
 }
