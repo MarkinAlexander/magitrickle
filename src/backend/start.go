@@ -155,8 +155,13 @@ func (a *App) Start(ctx context.Context) (err error) {
 		ipt.RegisterChainPatch("nat", "POSTROUTING")
 	}
 
+	// Чистка протухших relay-соединений - гигиена, а не условие старта:
+	// на ядрах без conntrack-netlink (стоковый OpenWrt без
+	// kmod-nf-conntrack-netlink) дамп отдаёт EINVAL, фатальсть здесь
+	// валала демон в crash-loop целиком (живой кейс owrt 24.10,
+	// 16.12.2026). Старые флаки умрут таймаутами сами.
 	if err := a.nfHelper.DeleteRelayConntrack(a.nfHelper.StartIdx); err != nil {
-		return fmt.Errorf("failed to remove stale relay connections before firewall cleanup: %w", err)
+		log.Warn().Err(err).Msg("failed to remove stale relay connections before firewall cleanup, continuing")
 	}
 	if err := a.nfHelper.CleanIPTables(); err != nil {
 		return fmt.Errorf("failed to clear iptables: %w", err)
