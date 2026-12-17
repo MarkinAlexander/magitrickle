@@ -3,12 +3,26 @@
 package netfilterTools
 
 import (
+	"errors"
 	"fmt"
 	"net/netip"
 
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
 )
+
+// conntrackCleanupErr - чистка conntrack через netlink - гигиена, а не
+// условие: на ядрах без nf_conntrack_netlink (ndm Кинетика, стоковый
+// OpenWrt) дамп отвечает EINVAL мгновенно. Ошибкой её считать нельзя:
+// выключение группы держит порт listener'а в closing, пока cleanup не
+// успех, и повторное включение ловит address already in use (прод-
+// Кинетик 19.12.2026). Флаки умрут таймаутами сами (старт-комментарий).
+func conntrackCleanupErr(err error) error {
+	if errors.Is(err, unix.EINVAL) {
+		return nil
+	}
+	return err
+}
 
 type relayConntrackFilter struct {
 	mark     uint32
@@ -67,7 +81,7 @@ func (r *IPSetToLink) DeleteOverrideConntrack() error {
 		return nil
 	}
 	if _, err := netlink.ConntrackDeleteFilters(netlink.ConntrackTable, unix.AF_INET, relayConntrackFilter{mark: r.mark, prefixes: prefixes}); err != nil {
-		return fmt.Errorf("failed to delete override conntrack entries for mark %d: %w", r.mark, err)
+		return fmt.Errorf("failed to delete override conntrack entries for mark %d: %w", r.mark, conntrackCleanupErr(err))
 	}
 	return nil
 }
@@ -83,7 +97,7 @@ func (nh *Helper) DeleteRelayConntrack(minimumGroupMark uint32) error {
 	}
 	filter := relayStartupConntrackFilter{minimumGroupMark: minimumGroupMark}
 	if _, err := netlink.ConntrackDeleteFilters(netlink.ConntrackTable, unix.AF_INET, filter); err != nil {
-		return fmt.Errorf("failed to delete stale relay conntrack entries: %w", err)
+		return fmt.Errorf("failed to delete stale relay conntrack entries: %w", conntrackCleanupErr(err))
 	}
 	return nil
 }
