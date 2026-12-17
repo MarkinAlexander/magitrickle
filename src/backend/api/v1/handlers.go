@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -18,6 +19,38 @@ import (
 
 	"github.com/rs/zerolog/log"
 )
+
+// groupSaveTimeout - дедлайн на записи групп. Застрявшая запись (клин
+// nfMu/iptables на медленных CPU - прод-Кинетик 17.12.2026: массовый PUT
+// висел минутами, клиенты отваливались по своим таймаутам, стеки
+// терялись) отвечает 500 немедленно и дампит стеки всех горутин в лог:
+// supervisor (mawg healMagitrickle) перезапускает демон и клин уходит.
+var groupSaveTimeout = 90 * time.Second
+
+// dumpGoroutines - стеки всех горутин в лог: без них клин не
+// диагностировать после рестарта.
+func dumpGoroutines(reason string) {
+	buf := make([]byte, 4<<20)
+	n := runtime.Stack(buf, true)
+	log.Error().Str("stacks", string(buf[:n])).Msg("goroutine dump: " + reason)
+}
+
+// withSaveTimeout - операция записи групп под дедлайном. Залипшая
+// горутина продолжает жить (отменить её нельзя), но вызывающий получает
+// 500 сразу и mawg перезапускает демон, освобождая клин.
+func withSaveTimeout(op func() error) error {
+	res := make(chan error, 1)
+	go func() {
+		res <- op()
+	}()
+	select {
+	case err := <-res:
+		return err
+	case <-time.After(groupSaveTimeout):
+		dumpGoroutines("group save timeout")
+		return errors.New("group save timeout: MagiTrickle будет перезапущен контроллером, повторите правку")
+	}
+}
 
 // Handler предоставляет набор методов для обработки API запросов.
 type Handler struct {
@@ -178,15 +211,13 @@ func (h *Handler) PutGroups(w http.ResponseWriter, r *http.Request) {
 	// интерливится с применением. Прежний disable-всех/пересборка рвала
 	// цепочки всех групп на каждую запись, а сбой оставлял рантайм
 	// полусобранным (500-е и «усечения» шторма 09.12)
-	failures := h.app.ReplaceUserGroups(newGroups)
-	if len(failures) > 0 {
-		utils.WriteError(w, http.StatusInternalServerError,
-			fmt.Sprintf("failed to enable %d group(s): %s", len(failures), strings.Join(failures, "; ")))
-		return
-	}
-	// SyncSubscriptionRuleSets acquires nfMu itself.
-	if err := h.app.SyncSubscriptionRuleSets(); err != nil {
-		log.Error().Err(err).Msg("subscription sync failed after group replace")
+	if err := withSaveTimeout(func() error {
+		if failures := h.app.ReplaceUserGroups(newGroups); len(failures) > 0 {
+			return fmt.Errorf("failed to enable %d group(s): %s", len(failures), strings.Join(failures, "; "))
+		}
+		// SyncSubscriptionRuleSets acquires nfMu itself.
+		return h.app.SyncSubscriptionRuleSets()
+	}); err != nil {
 		utils.WriteError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -289,12 +320,16 @@ func (h *Handler) PutGroup(w http.ResponseWriter, r *http.Request) {
 			models = append(models, group.Model())
 		}
 	}
-	if failures := h.app.ReplaceUserGroups(models); len(failures) > 0 {
-		utils.WriteError(w, http.StatusInternalServerError,
-			fmt.Sprintf("failed to update group: %s", strings.Join(failures, "; ")))
+	if err := withSaveTimeout(func() error {
+		if failures := h.app.ReplaceUserGroups(models); len(failures) > 0 {
+			return fmt.Errorf("failed to update group: %s", strings.Join(failures, "; "))
+		}
+		h.app.EnforceGroupJumpOrder()
+		return nil
+	}); err != nil {
+		utils.WriteError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	h.app.EnforceGroupJumpOrder()
 	utils.WriteJson(w, http.StatusOK, RespFromGroup(updatedGroup, true))
 	if r.URL.Query().Get("save") == "true" {
 		if err := h.app.SaveConfig(); err != nil {
