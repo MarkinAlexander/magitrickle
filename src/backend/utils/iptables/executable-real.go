@@ -2,15 +2,24 @@ package iptables
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"os/exec"
 	"regexp"
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/rs/zerolog/log"
 )
+
+// execTimeout - жёсткий предел жизни iptables-save/restore: зависший
+// процесс без него держит nfMu вечно, save-путь клинится насовсем
+// (прод-Кинетик 18-19.12.2026: клин save пережил рестарты). Флаг -w 5
+// ограничивает только ожидание xtables-lock, не сам вызов. Легитимный
+// restore на softfloat-MIPS укладывается в доли секунды.
+const execTimeout = 60 * time.Second
 
 type realIPTables struct {
 	saveCmd    string
@@ -63,7 +72,9 @@ func (ipt *realIPTables) waitSupportedSave() bool {
 		return ipt.waitSaveOK
 	}
 	var stderr bytes.Buffer
-	probe := exec.Command(ipt.saveCmd, "-w", "5")
+	probeCtx, probeCancel := context.WithTimeout(context.Background(), execTimeout)
+	defer probeCancel()
+	probe := exec.CommandContext(probeCtx, ipt.saveCmd, "-w", "5")
 	probe.Stdout = &bytes.Buffer{}
 	probe.Stderr = &stderr
 	err := probe.Run()
@@ -81,7 +92,9 @@ func (ipt *realIPTables) waitSupportedRestore() bool {
 	if ipt.waitRestoreOKCk {
 		return ipt.waitRestoreOK
 	}
-	probe := exec.Command(ipt.restoreCmd, "--noflush", "-w", "5")
+	probeCtx, probeCancel := context.WithTimeout(context.Background(), execTimeout)
+	defer probeCancel()
+	probe := exec.CommandContext(probeCtx, ipt.restoreCmd, "--noflush", "-w", "5")
 	probe.Stdin = bytes.NewReader(nil)
 	var stderr bytes.Buffer
 	probe.Stderr = &stderr
@@ -121,13 +134,20 @@ func (ipt *realIPTables) save(useWait bool) ([]byte, string, error) {
 	if useWait {
 		args = append(args, "-w", "5")
 	}
-	cmd := exec.Command(ipt.saveCmd, args...)
+	ctx, cancel := context.WithTimeout(context.Background(), execTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, ipt.saveCmd, args...)
 
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 
 	if err := cmd.Run(); err != nil {
+		if ctx.Err() != nil {
+			return nil, stderr.String(), fmt.Errorf(
+				"iptables-save timed out after %v", execTimeout,
+			)
+		}
 		return nil, stderr.String(), fmt.Errorf(
 			"iptables-save failed: %w: %s",
 			err, stderr.String(),
@@ -159,13 +179,20 @@ func (ipt *realIPTables) restore(data []byte, useWait bool) (string, error) {
 		args = append(args, "-w", "5")
 	}
 	args = append(args, "--noflush")
-	cmd := exec.Command(ipt.restoreCmd, args...)
+	ctx, cancel := context.WithTimeout(context.Background(), execTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, ipt.restoreCmd, args...)
 
 	var stderr bytes.Buffer
 	cmd.Stdin = bytes.NewReader(data)
 	cmd.Stderr = &stderr
 
 	if err := cmd.Run(); err != nil {
+		if ctx.Err() != nil {
+			return stderr.String(), fmt.Errorf(
+				"iptables-restore timed out after %v", execTimeout,
+			)
+		}
 		return stderr.String(), fmt.Errorf(
 			"iptables-restore failed: %w: %s%s",
 			err, stderr.String(), restoreErrorContext(stderr.String(), data),
