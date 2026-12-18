@@ -34,10 +34,13 @@ const bootstrapTestHost = "doh.test"
 // успех, если имени нет), a6 - AAAA-ответ для всех имён, hits - счётчик
 // принятых запросов (по нему проверяется кэш).
 type countingBootstrapDNS struct {
+	// hits первым полем: на 386 int64 под атомарной операцией требует
+	// 8-байтного выравнивания, в хвосте структуры смещение 4-байтное
+	// (panic unaligned 64-bit atomic operation)
+	hits    int64
 	mu      sync.Mutex
 	answers map[string]string
 	a6      string
-	hits    int64
 }
 
 func newCountingBootstrapDNS(answers map[string]string) *countingBootstrapDNS {
