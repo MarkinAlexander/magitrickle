@@ -299,6 +299,16 @@ func (ipt *IPTables) Commit() (err error) {
 				if err != nil {
 					return nil, nil, err
 				}
+				// -X умирающей цепочки - строго после всех флашей (125) и
+				// свипа прыжков (126): прыжки в неё живут в других умирающих
+				// цепочках, порядок пар F/X по map давал занятый -X
+				if _, isDelete := chain.(*chainDelete); isDelete && curTable[chainName] != nil {
+					if commandsPrioritized[127] == nil {
+						commandsPrioritized[127] = make([]command, 0)
+					}
+					commandsPrioritized[127] = append(commandsPrioritized[127],
+						command{Option: optionDeleteChain, Chain: chainNameBytes})
+				}
 				if commandsPrioritized[int8(priority)] == nil {
 					commandsPrioritized[int8(priority)] = make([]command, 0)
 				}

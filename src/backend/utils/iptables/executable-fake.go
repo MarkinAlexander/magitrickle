@@ -197,6 +197,19 @@ func (ipt *FakeIPTables) Restore(data []byte) error {
 				if len(ipt.rules[currentTable][chain]) != 0 {
 					return fmt.Errorf("cannot delete non-empty chain %s", chain)
 				}
+				// реальный -X отказывает и на занятой цепочке: прыжки из
+				// других цепочек держат refcount (прод-Кинетик 18.12.2026:
+				// -X MT_hook при живом прыжке из MT_OUTPUT валил рестора)
+				for other, rules := range ipt.rules[currentTable] {
+					if other == chain {
+						continue
+					}
+					for _, r := range rules {
+						if ruleJumpsToChain(r, map[string]bool{chain: true}) {
+							return fmt.Errorf("cannot delete referenced chain %s", chain)
+						}
+					}
+				}
 				delete(ipt.rules[currentTable], chain)
 
 			default:
