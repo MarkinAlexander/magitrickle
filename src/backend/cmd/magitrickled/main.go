@@ -12,6 +12,7 @@ import (
 
 	"magitrickle"
 	"magitrickle/constant"
+	"magitrickle/utils/stackdump"
 
 	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
@@ -89,9 +90,12 @@ func main() {
 		appResult <- app.Start(ctx)
 	}()
 
-	// Обработка системных сигналов для graceful shutdown
+	// Обработка системных сигналов для graceful shutdown. SIGUSR1 - дамп
+	// стеков в файл без завершения: живой клин save-пути диагностируется
+	// на проде (Кинетик, 18-19.12.2026: клин не убивал процесс, смотреть
+	// стеки было нечем)
 	sigChan := make(chan os.Signal, 1)
-	signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+	signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGUSR1)
 
 	var once sync.Once
 	shutdown := func() {
@@ -116,6 +120,12 @@ func main() {
 			case syscall.SIGHUP:
 				if err := app.LoadConfig(); err != nil {
 					log.Error().Err(err).Msg("failed to reload config")
+				}
+			case syscall.SIGUSR1:
+				if path, err := stackdump.WriteFile(constant.StackDumpPath, "SIGUSR1"); err != nil {
+					log.Error().Err(err).Msg("failed to write goroutine dump")
+				} else {
+					log.Warn().Str("path", path).Msg("goroutine dump written")
 				}
 			}
 		}
