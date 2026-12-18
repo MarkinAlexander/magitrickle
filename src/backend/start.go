@@ -305,6 +305,15 @@ func (a *App) Start(ctx context.Context) (err error) {
 
 // retryShutdownCleanup keeps relay listeners alive until interception and
 // routing cleanup succeeds. It runs synchronously during shutdown.
+//
+// Вечный ретрай здесь = вечный клин: очистка идёт под nfMu, все записи
+// групп висят в её очереди, а SIGTERM не завершает процесс - деферы
+// после этого не выполняются, нужен только kill -9 (прод-Кинетик
+// 18.12.2026: дамп стеков - горутина shutdown-петли в Disable держала
+// nfMu минутами на вечно падающем коммите). Провал очистки не фатален:
+// стартовая чистка и пересборка с диска схлопывают остатки.
+const shutdownCleanupMaxAttempts = 5
+
 func retryShutdownCleanup(cleanup func() error, retryInterval time.Duration, report func(error, int)) {
 	attempt := 0
 	for {
@@ -315,6 +324,9 @@ func retryShutdownCleanup(cleanup func() error, retryInterval time.Duration, rep
 			if report != nil {
 				report(err, attempt)
 			}
+		}
+		if attempt >= shutdownCleanupMaxAttempts {
+			return
 		}
 		time.Sleep(retryInterval)
 	}
