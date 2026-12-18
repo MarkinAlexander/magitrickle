@@ -163,8 +163,13 @@ func (a *App) Start(ctx context.Context) (err error) {
 	if err := a.nfHelper.DeleteRelayConntrack(a.nfHelper.StartIdx); err != nil {
 		log.Warn().Err(err).Msg("failed to remove stale relay connections before firewall cleanup, continuing")
 	}
+	// грязные цепочки после kill -9 и гонка с чужими писателями фаервола
+	// (ndm, каскадные хуки mawg) не должны убивать демон на старте:
+	// init-скрипт поднимает его один раз, умерший на старте демон = LAN
+	// DNS стоит до ручного вмешательства (прод-Кинетик 18.12.2026).
+	// Остатки схлопывают повторные коммиты желаний и reconcile.
 	if err := a.nfHelper.CleanIPTables(); err != nil {
-		return fmt.Errorf("failed to clear iptables: %w", err)
+		log.Error().Err(err).Msg("failed to clear iptables at start, continuing with stale chains")
 	}
 
 	linkUpdateChannel, linkUpdateDone, err := subscribeLinkUpdates()
@@ -200,6 +205,9 @@ func (a *App) Start(ctx context.Context) (err error) {
 	defer unixServer.Close()
 
 	a.startDNSListeners(newCtx, errChan)
+	// супервизор 3553: слушатели не должны умирать навсегда вместе с
+	// клином save-пути (прод-Кинетик 18-19.12, DNS LAN стоял часами)
+	go a.watchDNSListeners(newCtx, errChan)
 
 	linkNames, absent := resolveLinks(a.config.Link, linkExists, lanFallbackNames)
 	a.nfHelper.TrustedInputInterfaces = append([]string(nil), linkNames...)

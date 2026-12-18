@@ -42,6 +42,13 @@ type DNSMITMProxy struct {
 	maxIdle  uint
 	semaphore chan struct{}
 	timeout   time.Duration
+
+	// слушатели 3553 под надзором супервизора (dns_watch.go): он может
+	// форс-закрыть залипший сокет и переоткрыть (прод-Кинетик 18-19.12:
+	// слушатели умирали при живом API, DNS LAN стоял часами)
+	listenersMu sync.Mutex
+	udpConn     *net.UDPConn
+	tcpListener *net.TCPListener
 }
 
 // NewDNSMITMProxy принимает упорядоченный список апстримов (приоритет =
@@ -93,6 +100,7 @@ func (p *DNSMITMProxy) UpstreamsSnapshot() UpstreamsSnapshot {
 
 // Close closes all connection pools and releases resources
 func (p *DNSMITMProxy) Close() error {
+	p.CloseListeners()
 	p.zonesMu.Lock()
 	zones := p.zones
 	p.zones = nil
@@ -102,6 +110,49 @@ func (p *DNSMITMProxy) Close() error {
 	}
 	p.upstreams.close()
 	return nil
+}
+
+// CloseListeners форс-закрывает UDP/TCP слушатели: циклы выйдут по
+// net.ErrClosed, супервизор откроет их заново на тех же портах.
+func (p *DNSMITMProxy) CloseListeners() {
+	p.listenersMu.Lock()
+	uc, tc := p.udpConn, p.tcpListener
+	p.udpConn, p.tcpListener = nil, nil
+	p.listenersMu.Unlock()
+	if uc != nil {
+		_ = uc.Close()
+	}
+	if tc != nil {
+		_ = tc.Close()
+	}
+}
+
+func (p *DNSMITMProxy) registerUDPConn(c *net.UDPConn) {
+	p.listenersMu.Lock()
+	p.udpConn = c
+	p.listenersMu.Unlock()
+}
+
+func (p *DNSMITMProxy) registerTCPListener(l *net.TCPListener) {
+	p.listenersMu.Lock()
+	p.tcpListener = l
+	p.listenersMu.Unlock()
+}
+
+func (p *DNSMITMProxy) unregisterUDPConn(c *net.UDPConn) {
+	p.listenersMu.Lock()
+	if p.udpConn == c {
+		p.udpConn = nil
+	}
+	p.listenersMu.Unlock()
+}
+
+func (p *DNSMITMProxy) unregisterTCPListener(l *net.TCPListener) {
+	p.listenersMu.Lock()
+	if p.tcpListener == l {
+		p.tcpListener = nil
+	}
+	p.listenersMu.Unlock()
 }
 
 // requestUpstreamDNS - общий каскад (запрос вне зон).
@@ -428,6 +479,8 @@ func (p *DNSMITMProxy) ListenTCP(ctx context.Context, addr *net.TCPAddr) error {
 	if err != nil {
 		return fmt.Errorf("failed to listen tcp port: %v", err)
 	}
+	p.registerTCPListener(listener)
+	defer p.unregisterTCPListener(listener)
 	defer func() { _ = listener.Close() }()
 
 	// Close listener when context is cancelled
@@ -444,6 +497,12 @@ func (p *DNSMITMProxy) ListenTCP(ctx context.Context, addr *net.TCPAddr) error {
 		if err != nil {
 			// Check if context is done
 			if ctx.Err() != nil {
+				return nil
+			}
+
+			// слушатель закрыли принудительно (супервизор) - цикл обязан
+			// выйти, иначе крутится вхолостую на мёртвом сокете
+			if errors.Is(err, net.ErrClosed) {
 				return nil
 			}
 
@@ -516,6 +575,8 @@ func (p *DNSMITMProxy) ListenUDP(ctx context.Context, addr *net.UDPAddr) error {
 	if err != nil {
 		return fmt.Errorf("failed to listen udp port: %v", err)
 	}
+	p.registerUDPConn(conn)
+	defer p.unregisterUDPConn(conn)
 	defer func() { _ = conn.Close() }()
 
 	// Determine address type based on listening address
@@ -581,6 +642,12 @@ func (p *DNSMITMProxy) ListenUDP(ctx context.Context, addr *net.UDPAddr) error {
 
 			// Check if context is done
 			if ctx.Err() != nil {
+				return nil
+			}
+
+			// слушатель закрыли принудительно (супервизор) - выход, а не
+			// холостой спин на мёртвом сокете
+			if errors.Is(err, net.ErrClosed) {
 				return nil
 			}
 

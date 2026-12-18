@@ -48,6 +48,7 @@ type App struct {
 	nfMu sync.Mutex
 
 	dnsMITM              *dnsMITMProxy.DNSMITMProxy
+	dnsListenerGen       atomic.Int64
 	nfHelper             *netfilterTools.Helper
 	recordsCache         *recordsCache.Records
 	userRuleSets         []*RuleSet
