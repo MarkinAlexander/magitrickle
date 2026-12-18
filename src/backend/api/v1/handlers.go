@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"runtime"
 	"strconv"
 	"strings"
@@ -16,6 +17,7 @@ import (
 	"magitrickle/models"
 	"magitrickle/relay"
 	"magitrickle/utils/intID"
+	"magitrickle/utils/stackdump"
 
 	"github.com/rs/zerolog/log"
 )
@@ -27,22 +29,48 @@ import (
 // supervisor (mawg healMagitrickle) перезапускает демон и клин уходит.
 var groupSaveTimeout = 90 * time.Second
 
-// dumpGoroutines - стеки всех горутин в лог: без них клин не
-// диагностировать после рестарта.
+// groupSaveHardTimeout - предел жизни клина в процессе: застрявшая
+// запись держит nfMu, DNS-обработчики встают в очередь за групповыми
+// локами - вечный клин не вылечить рестартом клиента. Дамп стеков в
+// файл и самозавершение: init/mawg поднимут чистый процесс (прод
+// 18-19.12: клин пережил 6 рестартов mawg, DNS LAN стоял, пока не
+// вмешались руками).
+var groupSaveHardTimeout = 120 * time.Second
+
+// saveHardExit - хард-выход после дамп. Переменная ради тестов:
+// os.Exit внутри процесса не проверить.
+var saveHardExit = func(reason string) {
+	dumpGoroutines(reason)
+	os.Exit(1)
+}
+
+// dumpGoroutines - стеки всех горутин в лог и в файл: без них клин не
+// диагностировать после рестарта. Файл обязателен - на Entware stdout
+// init-скрипт режет в /dev/null, лог уходит в никуда (прод 18-19.12).
 func dumpGoroutines(reason string) {
 	buf := make([]byte, 4<<20)
 	n := runtime.Stack(buf, true)
+	if path, err := stackdump.WriteFile(constant.StackDumpPath, reason); err != nil {
+		log.Error().Err(err).Msg("failed to write goroutine dump file")
+	} else {
+		log.Warn().Str("path", path).Msg("goroutine dump written to file")
+	}
 	log.Error().Str("stacks", string(buf[:n])).Msg("goroutine dump: " + reason)
 }
 
 // withSaveTimeout - операция записи групп под дедлайном. Залипшая
-// горутина продолжает жить (отменить её нельзя), но вызывающий получает
-// 500 сразу и mawg перезапускает демон, освобождая клин.
+// горутина продолжает жить (отменить её нельзя): вызывающий получает 500
+// по groupSaveTimeout; если клин пережил и хард-лимит - процесс
+// завершает себя (после дамп в файл).
 func withSaveTimeout(op func() error) error {
 	res := make(chan error, 1)
 	go func() {
 		res <- op()
 	}()
+	hard := time.AfterFunc(groupSaveHardTimeout, func() {
+		saveHardExit("group save hard timeout: self exit")
+	})
+	defer hard.Stop()
 	select {
 	case err := <-res:
 		return err
@@ -795,7 +823,7 @@ func (h *Handler) PutDnsZones(w http.ResponseWriter, r *http.Request) {
 	h.GetDnsZones(w, r)
 }
 
-//	@Router			/api/v1/dns/hosts [get]
+// @Router			/api/v1/dns/hosts [get]
 func (h *Handler) GetDnsHosts(w http.ResponseWriter, r *http.Request) {
 	pairs, ok := h.app.DnsHostsSnapshot()
 	if !ok {
