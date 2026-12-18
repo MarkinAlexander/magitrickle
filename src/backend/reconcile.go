@@ -28,6 +28,17 @@ import (
 
 const reconcileInterval = 30 * time.Second
 
+// rulesetResyncEvery - каждый N-й reconcile-тик включённые группы
+// перепроходят Sync(): ipset-записи статических подсетей могут быть
+// снесены переходным состоянием (шторм правил off->on) и не
+// восстанавливаются до следующей мутации группы - трафик уходит напрямую
+// мимо туннеля навсегда (прод-Кинетик 18.12.2026: 6 из 9 подсетей
+// telegram отсутствовали в ipset часами). Sync дешёвый (list+diff
+// ipset), записи статических подсетей постоянные.
+const rulesetResyncEvery = 10
+
+var reconcileTickCount = 0
+
 var groupHookPoints = []struct{ table, chain string }{
 	{"filter", "FORWARD"},
 	{"mangle", "PREROUTING"},
@@ -104,7 +115,21 @@ func (a *App) reconcileOnce() {
 	// увести джамп в конец; чиним и прочий дрейф (no-op без расхождения)
 	a.enforceGroupJumpOrderNF(live4, live4ok)
 
-	// (4) relay: listener'ы и таблицы резолвера по текущему списку
+	// (4) каждый N-й тик - полный Sync включённых групп: ipset-записи
+	// статических подсетей, снесённые переходным состоянием, восстанавливаются
+	reconcileTickCount++
+	if reconcileTickCount%rulesetResyncEvery == 0 {
+		for _, g := range a.ruleSetSnapshot() {
+			if !g.ConfiguredEnabled() || !g.Enabled() {
+				continue
+			}
+			if err := g.Sync(); err != nil {
+				log.Warn().Err(err).Str("group", g.DisplayName()).Msg("ruleset resync failed, retry next window")
+			}
+		}
+	}
+
+	// (5) relay: listener'ы и таблицы резолвера по текущему списку
 	// групп (идемпотентно; покрывает восстановление после ре-инабла
 	// группы и после ручных правок конфига)
 	a.syncRelay()
