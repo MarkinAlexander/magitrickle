@@ -74,6 +74,11 @@ func seedJumps(t *testing.T, a *App, parent string, chains []string) {
 		}
 	}
 	for _, ch := range chains {
+		// реальный Enable регистрирует цепочку группы в том же коммите,
+		// что и прыжок на неё - иначе билдер выкинет висячий прыжок
+		if err := a.nfHelper.IPTables4.RegisterChainPatch("mangle", ch); err != nil {
+			t.Fatalf("register group chain %s: %v", ch, err)
+		}
 		if err := a.nfHelper.IPTables4.Append("mangle", parent, "-j", ch); err != nil {
 			t.Fatalf("seed append %s: %v", ch, err)
 		}

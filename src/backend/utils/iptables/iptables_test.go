@@ -4,8 +4,8 @@ package iptables
 
 import (
 	"bytes"
-	"fmt"
 	"errors"
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -705,6 +705,11 @@ func TestChainPatchInsertClampedInStream(t *testing.T) {
 	rec.SetInitialRules("nat", "PREROUTING", [][]string{
 		{"-j", "NDM_A"}, {"-j", "NDM_B"},
 	})
+	// цепочка-таргет существует: реальный MT_DNSOR живёт в nat с момента
+	// старта, прыжок на неё легитимен
+	rec.SetInitialRules("nat", "MT_DNSOR", [][]string{
+		{"-j", "RETURN"},
+	})
 	ipt := NewIPTables(rec)
 	if err := ipt.RegisterChainPatch("nat", "PREROUTING"); err != nil {
 		t.Fatal(err)
@@ -738,11 +743,11 @@ func TestChainPatchInsertClampedInStream(t *testing.T) {
 // случаи: Кинетик и OpenWrt 24.10 (инцидент rev18 на 0.62).
 func TestInvalidOptionPhrases(t *testing.T) {
 	cases := map[string]bool{
-		"iptables-save: invalid option -- 'w'":          true,
-		"iptables-save: unrecognized option: w":          true,
-		"Look at manual page `iptables-save.8'":         false,
-		"iptables-restore: line 70 failed":               false,
-		"":                                               false,
+		"iptables-save: invalid option -- 'w'":  true,
+		"iptables-save: unrecognized option: w": true,
+		"Look at manual page `iptables-save.8'": false,
+		"iptables-restore: line 70 failed":      false,
+		"":                                      false,
 	}
 	for stderr, want := range cases {
 		if got := invalidOption(stderr); got != want {

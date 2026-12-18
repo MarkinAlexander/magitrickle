@@ -19,10 +19,12 @@ func New(chainPrefix, ipsetPrefix string, disableIPv4, disableIPv6 bool, startId
 
 	if !disableIPv4 {
 		ipt4 = iptables.NewIPTables(iptables.NewRealIPTables())
+		ipt4.SetOwnChainPrefix(chainPrefix)
 	}
 
 	if !disableIPv6 {
 		ipt6 = iptables.NewIPTables(iptables.NewRealIP6Tables())
+		ipt6.SetOwnChainPrefix(chainPrefix)
 	}
 
 	return &Helper{

@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -28,7 +29,18 @@ var (
 type IPTables struct {
 	rules      map[string]map[string]chain
 	executable Executable
-	sync       sync.RWMutex
+	// ownPrefix - префикс СВОИХ цепочек: висячие прыжки только на них
+	// выбрасываются билдером (чужие ссылки - не наше дело)
+	ownPrefix string
+	sync      sync.RWMutex
+}
+
+// SetOwnChainPrefix включает выбрасывание прыжков на отсутствующие
+// цепочки с этим префиксом. Пустой префикс (по умолчанию) - фича выключена.
+func (ipt *IPTables) SetOwnChainPrefix(prefix string) {
+	ipt.sync.Lock()
+	ipt.ownPrefix = prefix
+	ipt.sync.Unlock()
 }
 
 // tableRange - границы потока одной таблицы в буфере коммита
@@ -340,6 +352,23 @@ func (ipt *IPTables) Commit() (err error) {
 				continue
 			}
 
+			// валидные цели прыжков: цепочки желаний (объявляются или уже
+			// существуют) плюс живые. Своя цепочка вне обоих множеств -
+			// висячая ссылка: restore v1.4.21 отказывается грузить -j на
+			// несуществующую цепочку и валил ВЕСЬ транзакт, каждую запись
+			// групп (прод-Кинетик 18.12.2026: прыжок 2ip на цепочку
+			// каскада после её удаления - PUT 500 в ловушке-22)
+			validTargets := make(map[string]bool, len(table)+len(curTable))
+			for chainName := range table {
+				validTargets[chainName] = true
+			}
+			for chainName := range curTable {
+				validTargets[chainName] = true
+			}
+			if ipt.ownPrefix != "" {
+				ruleDropped += dropForeignJumps(commandsPrioritized, ipt.ownPrefix, validTargets)
+			}
+
 			// снос цепочки: снимаем все живые прыжки на неё по всему
 			// столу ДО -X, иначе CHAIN_DEL Resource busy валит транзакт
 			// (осиротевшие legacy-прыжки на базовых цепочках никто не
@@ -627,6 +656,43 @@ func chainDeleteSweep(table map[string]chain, curTable map[string][]Rule, comman
 func ruleJumpsToChain(rule Rule, targets map[string]bool) bool {
 	for i := 0; i+1 < len(rule); i++ {
 		if (string(rule[i]) == "-j" || string(rule[i]) == "-g") && targets[string(rule[i+1])] {
+			return true
+		}
+	}
+	return false
+}
+
+// dropForeignJumps выкидывает -A/-I правила с прыжком на СВОЮ цепочку
+// (prefix) вне validTargets и возвращает число выкинутых. Правило
+// вернётся само, когда владелец цепочки её создаст. Чужие цепочки и
+// вербальные таргеты не трогаем - не наше дело.
+func dropForeignJumps(commandsPrioritized map[int8][]command, prefix string, validTargets map[string]bool) int {
+	dropped := 0
+	for prio, cmds := range commandsPrioritized {
+		kept := cmds[:0]
+		for _, cmd := range cmds {
+			if cmd.Option != optionAppend && cmd.Option != optionInsert {
+				kept = append(kept, cmd)
+				continue
+			}
+			if !ruleJumpsOwnForeign(cmd.Rule, prefix, validTargets) {
+				kept = append(kept, cmd)
+				continue
+			}
+			dropped++
+		}
+		commandsPrioritized[prio] = kept
+	}
+	return dropped
+}
+
+func ruleJumpsOwnForeign(rule Rule, prefix string, validTargets map[string]bool) bool {
+	for i := 0; i+1 < len(rule); i++ {
+		if string(rule[i]) != "-j" && string(rule[i]) != "-g" {
+			continue
+		}
+		t := string(rule[i+1])
+		if strings.HasPrefix(t, prefix) && !validTargets[t] {
 			return true
 		}
 	}
