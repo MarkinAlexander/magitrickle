@@ -215,16 +215,23 @@ func (a *App) LoadConfig() error {
 
 	a.subscriptionSyncMu.Lock()
 	defer a.subscriptionSyncMu.Unlock()
+	a.nfMu.Lock()
+	defer a.nfMu.Unlock()
 
 	a.stateMu.Lock()
 	defer a.stateMu.Unlock()
 
 	if cfg.Groups != nil {
 		// отключаем старые группы и очищаем срез
+		var failedCleanup []*RuleSet
 		for _, group := range a.userRuleSets {
-			_ = group.Disable()
+			if err := group.Disable(); err != nil {
+				log.Error().Err(err).Str("group", group.DisplayName()).Msg("failed to disable old group during config reload")
+				failedCleanup = append(failedCleanup, group)
+			}
 		}
-		a.userRuleSets = a.userRuleSets[:0]
+		a.userRuleSets = failedCleanup
+		a.publishRelayRouteSetsLocked()
 
 		for _, group := range *cfg.Groups {
 			if match, _ := colorRegExp.MatchString(group.Color); !match {

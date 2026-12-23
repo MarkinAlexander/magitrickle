@@ -1,4 +1,69 @@
 definitions:
+  relay.ConnectionStatus:
+    properties:
+      device:
+        example: warpv6
+        type: string
+      family:
+        enum:
+        - ipv4
+        - ipv6
+        example: ipv6
+        type: string
+      original:
+        example: 192.0.2.1:443
+        type: string
+      target:
+        example: '[2606:4700:4700::1111]:443'
+        type: string
+    type: object
+  relay.GroupStatus:
+    properties:
+      active:
+        example: 0
+        format: int64
+        type: integer
+      failed:
+        example: 0
+        format: int64
+        type: integer
+      connections:
+        items:
+          $ref: '#/definitions/relay.ConnectionStatus'
+        type: array
+      groupId:
+        example: 0a1b2c3d
+        type: string
+      ok:
+        example: 0
+        format: int64
+        type: integer
+      port:
+        example: 9050
+        type: integer
+    type: object
+  relay.ServerStatus:
+    properties:
+      active:
+        example: 0
+        format: int64
+        type: integer
+      failed:
+        example: 0
+        format: int64
+        type: integer
+      groups:
+        items:
+          $ref: '#/definitions/relay.GroupStatus'
+        type: array
+      ok:
+        example: 0
+        format: int64
+        type: integer
+      running:
+        example: true
+        type: boolean
+    type: object
   types.ErrorRes:
     properties:
       error:
@@ -19,6 +84,8 @@ definitions:
       interface:
         example: nwg0
         type: string
+      ipOverride:
+        $ref: '#/definitions/types.IpOverrideReq'
       name:
         example: Routing
         type: string
@@ -47,6 +114,8 @@ definitions:
       interface:
         example: nwg0
         type: string
+      ipOverride:
+        $ref: '#/definitions/types.IpOverrideRes'
       name:
         example: Routing
         type: string
@@ -88,6 +157,26 @@ definitions:
           $ref: '#/definitions/types.InterfaceRes'
         type: array
     type: object
+  types.IpOverrideReq:
+    properties:
+      enabled:
+        example: true
+        type: boolean
+      rules:
+        items:
+          $ref: '#/definitions/types.OverrideRuleReq'
+        type: array
+    type: object
+  types.IpOverrideRes:
+    properties:
+      enabled:
+        example: true
+        type: boolean
+      rules:
+        items:
+          $ref: '#/definitions/types.OverrideRuleRes'
+        type: array
+    type: object
   types.NetfilterDHookReq:
     properties:
       table:
@@ -95,6 +184,38 @@ definitions:
         type: string
       type:
         example: iptables
+        type: string
+    type: object
+  types.OverrideRuleReq:
+    properties:
+      on:
+        description: 'nil = включено (импорт sing-box не несёт выключенных правил)'
+        example: true
+        type: boolean
+      sources:
+        description: 'исходные IPv4-адреса/CIDR; IPv6-источники отклоняются'
+        example: 149.154.175.100/32
+        items:
+          type: string
+        type: array
+      target:
+        description: 'адрес назначения IPv4 или IPv6; порт оригинального соединения сохраняется'
+        example: 2001:b28:f23d:f003::a
+        type: string
+    type: object
+  types.OverrideRuleRes:
+    properties:
+      on:
+        description: 'nil = включено'
+        example: true
+        type: boolean
+      sources:
+        example: 149.154.175.100/32
+        items:
+          type: string
+        type: array
+      target:
+        example: 2001:b28:f23d:f003::a
         type: string
     type: object
   types.RuleReq:
@@ -563,6 +684,19 @@ paths:
       summary: Обновить правило
       tags:
       - rules
+  /api/v1/relay/status:
+    get:
+      description: 'Listener''ы, порты, счётчики и активные соединения по группам. Для соединения указаны оригинальный адрес, цель, интерфейс и семейство IP. При выключенном IP Override Running=false и пустой список групп.'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/relay.ServerStatus'
+      summary: Состояние Native Relay (IP Override)
+      tags:
+      - system
   /api/v1/system/config/save:
     post:
       description: Сохраняет текущую конфигурацию в постоянную память

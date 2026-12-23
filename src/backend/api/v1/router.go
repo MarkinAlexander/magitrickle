@@ -107,5 +107,8 @@ func NewRouter(a app.Main) chi.Router {
 			r.Post("/netfilterd", h.NetfilterDHook)
 		})
 	})
+	r.Route("/relay", func(r chi.Router) {
+		r.Get("/status", h.RelayStatus)
+	})
 	return r
 }
