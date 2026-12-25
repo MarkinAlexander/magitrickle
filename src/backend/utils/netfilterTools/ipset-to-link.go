@@ -153,6 +153,17 @@ func (r *IPSetToLink) RelayRoute() (mark uint32, iface string, ok bool) {
 	return r.relayMark, r.ifaceName, true
 }
 
+// RouteSpec - текущие марка, таблица и relay-марка группы для аудиторов
+// свипа. ok=false: группа не включена, в ядре беречь нечего.
+func (r *IPSetToLink) RouteSpec() (mark uint32, table int, relayMark uint32, ok bool) {
+	r.locker.Lock()
+	defer r.locker.Unlock()
+	if !r.enabled.Load() {
+		return 0, 0, 0, false
+	}
+	return r.mark, r.table, r.relayMark, true
+}
+
 func (r *IPSetToLink) mangleOutputChain() string {
 	return r.nh.ChainPrefix + "OUTPUT"
 }
@@ -1022,24 +1033,23 @@ func (r *IPSetToLink) disable() error {
 	if !r.enabled.Load() {
 		return nil
 	}
-	firewallErr := errors.Join(
+	// best-effort целиком: ранний выход при сбое deleteIPTablesRules
+	// оставлял маршруты/fwmark-правила в ядре навсегда - аллокатор считает
+	// таблицу занятой, метки уходят вверх (утечка, слово владельца
+	// 17.12.2026). Сбой iptables не должен блокировать netlink-чистку:
+	// iptables-остатки дошлиивают последующие коммиты желаний, у netlink
+	// модели нет - здесь последний шанс.
+	errs := []error{
 		r.deleteIPTablesRules(r.nh.IPTables4),
 		r.deleteIPTablesRules(r.nh.IPTables6),
-	)
-	if firewallErr != nil {
-		return firewallErr
-	}
-	if err := r.deleteIPRoute(); err != nil {
-		return err
-	}
-	if err := r.deleteIPRule(); err != nil {
-		return err
+		r.deleteIPRoute(),
+		r.deleteIPRule(),
 	}
 	// таблица уходит целиком: снести и правила, которые указатели не
 	// помнили (утечка прошлых инкарнаций)
 	r.sweepStaleTableRules()
 	r.enabled.Store(false)
-	return nil
+	return errors.Join(errs...)
 }
 
 func (r *IPSetToLink) Disable() error {
@@ -1056,23 +1066,17 @@ func (r *IPSetToLink) ClearIfDisabled() error {
 	if r.enabled.Load() {
 		return nil
 	}
-	firewallErr := errors.Join(
+	// best-effort: как в disable() - сбой iptables не отменяет netlink-чистку
+	errs := []error{
 		r.deleteIPTablesRules(r.nh.IPTables4),
 		r.deleteIPTablesRules(r.nh.IPTables6),
-	)
-	if firewallErr != nil {
-		return firewallErr
-	}
-	if err := r.deleteIPRoute(); err != nil {
-		return err
-	}
-	if err := r.deleteIPRule(); err != nil {
-		return err
+		r.deleteIPRoute(),
+		r.deleteIPRule(),
 	}
 	// восстановление после сбоя: память о правилах могла умереть вместе
 	// с прошлой инкарнацией - снести всё, что ведёт в нашу таблицу
 	r.sweepStaleTableRules()
-	return nil
+	return errors.Join(errs...)
 }
 
 func (r *IPSetToLink) LinkUpHook(event netlink.LinkUpdate) error {

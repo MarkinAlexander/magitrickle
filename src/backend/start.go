@@ -244,6 +244,16 @@ func (a *App) Start(ctx context.Context) (err error) {
 	// прыжки под ногами). Теперь провал группы логируется и группа будет
 	// достроена reconcile-тиком.
 	a.nfMu.Lock()
+	// netlink-гигиена: осиротевшие fwmark-правила и policy-таблицы прошлых
+	// сессий (kill -9, сорванный teardown) аллокатор меток считает занятыми
+	// навсегда, новые группы уходят вверх по диапазону. Как чистки выше -
+	// гигиена, не условие старта. Живых групп ещё нет, всё диапазона чужое.
+	if sweptRules, sweptTables, err := a.nfHelper.SweepStaleKernelState(nil, nil); err != nil {
+		log.Warn().Err(err).Msg("failed to sweep stale netlink state at start, continuing")
+	} else if sweptRules > 0 || sweptTables > 0 {
+		log.Info().Int("rules", sweptRules).Int("tables", sweptTables).
+			Msg("swept stale fwmark rules and policy tables at start")
+	}
 	var bootErrs []error
 	for _, group := range a.ruleSetSnapshot() {
 		if err := group.Enable(); err != nil {

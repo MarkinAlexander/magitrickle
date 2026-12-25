@@ -37,6 +37,12 @@ const reconcileInterval = 30 * time.Second
 // ipset), записи статических подсетей постоянные.
 const rulesetResyncEvery = 10
 
+// staleSweepEvery - каждый N-й reconcile-тик аудит netlink-состояния:
+// осиротевшие fwmark-правила и policy-таблицы сносятся (stale-sweep.go),
+// живые группы не трогаются. Ловит потерянное между стартами и то, что
+// не дошло через disable, за 10 минут.
+const staleSweepEvery = 20
+
 var reconcileTickCount = 0
 
 var groupHookPoints = []struct{ table, chain string }{
@@ -129,10 +135,46 @@ func (a *App) reconcileOnce() {
 		}
 	}
 
-	// (5) relay: listener'ы и таблицы резолвера по текущему списку
+	// (5) каждый N-й тик - аудит netlink: снести осиротевшие fwmark-правила
+	// и policy-таблицы, живые метки/таблицы групп в keep-наборах
+	if reconcileTickCount%staleSweepEvery == 0 {
+		a.sweepStaleKernelStateNF()
+	}
+
+	// (6) relay: listener'ы и таблицы резолвера по текущему списку
 	// групп (идемпотентно; покрывает восстановление после ре-инабла
 	// группы и после ручных правок конфига)
 	a.syncRelay()
+}
+
+// sweepStaleKernelStateNF - разовый аудит netlink-состояния, вызывать под
+// nfMu. Keep-наборы - метки и таблицы всех включённых групп (включая
+// relay-марки IP Override); остальное MT-диапазона - чужое.
+func (a *App) sweepStaleKernelStateNF() {
+	if a.nfHelper == nil {
+		return
+	}
+	keepMarks := make(map[uint32]struct{})
+	keepTables := make(map[int]struct{})
+	for _, g := range a.ruleSetSnapshot() {
+		mark, table, relayMark, ok := g.routeSpecSnapshot()
+		if !ok {
+			continue
+		}
+		keepMarks[mark] = struct{}{}
+		if relayMark != 0 {
+			keepMarks[relayMark] = struct{}{}
+		}
+		keepTables[table] = struct{}{}
+	}
+	sweptRules, sweptTables, err := a.nfHelper.SweepStaleKernelState(keepMarks, keepTables)
+	if err != nil {
+		log.Warn().Err(err).Msg("reconcile: stale netlink sweep failed partially")
+	}
+	if sweptRules > 0 || sweptTables > 0 {
+		log.Info().Int("rules", sweptRules).Int("tables", sweptTables).
+			Msg("reconcile: swept stale fwmark rules and policy tables")
+	}
 }
 
 // liveRulesSnapshot читает live-iptables один раз (nil IPT - nil, false).

@@ -592,7 +592,12 @@ func TestDisableOverrideRedirectKeepsLiveRedirectOnCommitFailure(t *testing.T) {
 	}
 }
 
-func TestDisableKeepsRouteWhenNetfilterRemovalFails(t *testing.T) {
+// Сбой netfilter-чистки не должен оставлять группу полуживой: disable
+// best-effort, группа выключается даже при ошибке iptables (ранний выход
+// оставлял kernel-состояние навсегда - аллокатор меток не переиспользовал
+// таблицу, утечка; группа с enabled=true давала вечные «cleanup before
+// retry failed» в reconcile).
+func TestDisableReleasesRouteWhenNetfilterRemovalFails(t *testing.T) {
 	base := iptables.NewFakeIPTables(iptables.ProtocolIPv4)
 	failing := &failingRestoreIPTables{FakeIPTables: base}
 	ipt := iptables.NewIPTables(failing)
@@ -615,8 +620,10 @@ func TestDisableKeepsRouteWhenNetfilterRemovalFails(t *testing.T) {
 	if err := link.Disable(); err == nil {
 		t.Fatal("expected injected netfilter commit error")
 	}
-	mark, device, ok := link.RelayRoute()
-	if !link.enabled.Load() || !ok || mark != 5432 || device != "nwg0" {
-		t.Fatalf("route was released after failed Netfilter cleanup: enabled=%v mark=%d device=%q ok=%v", link.enabled.Load(), mark, device, ok)
+	if link.enabled.Load() {
+		t.Fatal("disable best-effort must clear enabled even on netfilter failure")
+	}
+	if _, _, ok := link.RelayRoute(); ok {
+		t.Fatal("relay route must be released after best-effort disable")
 	}
 }

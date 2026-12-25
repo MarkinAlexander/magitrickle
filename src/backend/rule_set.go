@@ -201,6 +201,17 @@ func (g *RuleSet) RelayRoute() (mark uint32, device string, ok bool) {
 	return route.mark, route.device, true
 }
 
+// routeSpecSnapshot - марка/таблица/relay-марка включённой группы для
+// аудита свипа (reconcile). ok=false - группа выключена.
+func (g *RuleSet) routeSpecSnapshot() (mark uint32, table int, relayMark uint32, ok bool) {
+	g.locker.Lock()
+	defer g.locker.Unlock()
+	if g.ipsetToLink == nil {
+		return 0, 0, 0, false
+	}
+	return g.ipsetToLink.RouteSpec()
+}
+
 func (g *RuleSet) addIPv4Subnet(subnet netfilterTools.IPv4Subnet, ttl netfilterTools.IPSetTimeout) error {
 	return g.ipset.AddIPv4Subnet(subnet, ttl)
 }
@@ -473,26 +484,35 @@ func (g *RuleSet) disable() error {
 		return nil
 	}
 
+	// best-effort: сбой одной поверхности не должен останавливать очистку
+	// остальных и оставлять группу с enabled=true - следующий Enable()
+	// тогда no-op (CAS) и группа висит полумёртвой до бесконечных
+	// «cleanup before retry failed» в reconcile. Неудающиеся поверхности
+	// не зануляю: живой указатель позволяет следующему Disable дочистить.
+	var errs []error
 	if g.ipsetToLink != nil {
 		if err := g.ipsetToLink.Disable(); err != nil {
-			return fmt.Errorf("failed to unlink ipset from interface: %w", err)
+			errs = append(errs, fmt.Errorf("failed to unlink ipset from interface: %w", err))
+		} else {
+			g.ipsetToLink = nil
 		}
-		g.ipsetToLink = nil
 	}
 	if g.ipset != nil {
 		if err := g.ipset.Disable(); err != nil {
-			return fmt.Errorf("failed to destroy ipset: %w", err)
+			errs = append(errs, fmt.Errorf("failed to destroy ipset: %w", err))
+		} else {
+			g.ipset = nil
 		}
-		g.ipset = nil
 	}
 	if g.srcIPSet != nil {
 		if err := g.srcIPSet.Disable(); err != nil {
-			return fmt.Errorf("failed to destroy source ipset: %w", err)
+			errs = append(errs, fmt.Errorf("failed to destroy source ipset: %w", err))
+		} else {
+			g.srcIPSet = nil
 		}
-		g.srcIPSet = nil
 	}
 	g.enabled.Store(false)
-	return nil
+	return errors.Join(errs...)
 }
 
 func (g *RuleSet) Disable() error {
