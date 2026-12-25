@@ -301,6 +301,11 @@ func (ipt *IPTables) Commit() (err error) {
 			tableNameBytes := []byte(tableName)
 
 			commandsPrioritized := make(map[int8][]command)
+			// объявления отсутствующих в kernel цепочек: и с правилами,
+			// и пустых (чистых таргетов прыжков вроде MT_OUTPUT - желания
+			// групп ссылаются на них до появления собственных команд).
+			// Пишутся строго до команд, порядок детерминированный
+			declarations := make([][]byte, 0, len(table))
 			for chainName, chain := range table {
 				chainNameBytes := []byte(chainName)
 				var curChain []Rule
@@ -321,30 +326,41 @@ func (ipt *IPTables) Commit() (err error) {
 					commandsPrioritized[127] = append(commandsPrioritized[127],
 						command{Option: optionDeleteChain, Chain: chainNameBytes})
 				}
-				if commandsPrioritized[int8(priority)] == nil {
-					commandsPrioritized[int8(priority)] = make([]command, 0)
-				}
 				if len(commands) > 0 {
-					if !tableExists {
-						tableStarts = append(tableStarts, tableRange{name: tableNameBytes, start: buf.Len()})
-						buf.WriteByte('*')
-						buf.Write(tableNameBytes)
-						buf.WriteByte('\n')
-						tableExists = true
-					}
-					// объявление цепочки в потоке создаёт её в батче и
-					// ПРЯЧЕТ от -D её kernel-правила (живой кейс owrt
-					// 17.12.2026: RULE_DELETE ENOENT по существующему
-					// правилу валил весь транзакт mangle, каждый reconcile
-					// откатывался, PUT override отдавал 500). Объявляем
-					// только отсутствующие в kernel цепочки - для
-					// существующих все операции работают по имени.
-					if curTable[chainName] == nil {
-						buf.WriteByte(':')
-						buf.Write(chainNameBytes)
-						buf.WriteString(" - [0:0]\n")
+					if commandsPrioritized[int8(priority)] == nil {
+						commandsPrioritized[int8(priority)] = make([]command, 0)
 					}
 					commandsPrioritized[int8(priority)] = append(commandsPrioritized[int8(priority)], commands...)
+				}
+				// объявление цепочки в потоке создаёт её в батче и ПРЯЧЕТ
+				// от -D её kernel-правила (живой кейс owrt 17.12.2026:
+				// RULE_DELETE ENOENT по существующему правилу валил весь
+				// транзакт mangle, каждый reconcile откатывался, PUT
+				// override отдавал 500). Объявляем только отсутствующие в
+				// kernel цепочки - для существующих все операции работают
+				// по имени. Пустые цепочки объявляются тоже: после сноса
+				// ndm прыжки на них валили весь рестор (прод 25.12.2026:
+				// -I OUTPUT -j MT_OUTPUT при снесённом ndm MT_OUTPUT -
+				// каждая запись групп 500, пока рестарт не пересоздаст)
+				if _, isDelete := chain.(*chainDelete); !isDelete && curTable[chainName] == nil {
+					declarations = append(declarations, chainNameBytes)
+				}
+			}
+			if len(declarations) > 0 {
+				slices.SortFunc(declarations, func(a, b []byte) int { return bytes.Compare(a, b) })
+			}
+			if len(declarations) > 0 || len(commandsPrioritized) > 0 {
+				if !tableExists {
+					tableStarts = append(tableStarts, tableRange{name: tableNameBytes, start: buf.Len()})
+					buf.WriteByte('*')
+					buf.Write(tableNameBytes)
+					buf.WriteByte('\n')
+					tableExists = true
+				}
+				for _, decl := range declarations {
+					buf.WriteByte(':')
+					buf.Write(decl)
+					buf.WriteString(" - [0:0]\n")
 				}
 			}
 
